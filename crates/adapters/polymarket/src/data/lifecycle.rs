@@ -24,12 +24,11 @@ use nautilus_common::{
 use nautilus_core::AtomicMap;
 use nautilus_live::task::TaskGroupGuard;
 use nautilus_model::events::PositionEvent;
-use parking_lot::Mutex;
 
 use super::{
     PolymarketDataClient,
     dispatch::{WsMessageContext, handle_ws_message},
-    instruments::{InstrumentUpdateState, refresh_expired_market_closure},
+    instruments::refresh_expired_market_closure,
 };
 use crate::{
     data_types::register_polymarket_custom_data,
@@ -51,6 +50,7 @@ impl PolymarketDataClient {
 
         let watchlist = self.resolve_poll_watchlist.clone();
         let instruments = self.instruments.clone();
+        let cache = self.cache.clone();
         let owner_lock = self.resolve_watch_apply_mutex.clone();
         let closed_condition_ids = self.subscriptions.closed_condition_ids.clone();
 
@@ -60,6 +60,7 @@ impl PolymarketDataClient {
                 &closed_condition_ids,
                 &watchlist,
                 &instruments,
+                cache.as_ref(),
                 event,
             );
         });
@@ -93,6 +94,7 @@ impl PolymarketDataClient {
             instruments: self.instruments.clone(),
             instrument_update_state: self.instrument_update_state.clone(),
             gamma_client: self.provider.http_client().clone(),
+            clob_client: self.clob_public_client.clone(),
             filters: self.provider.filters(),
             resolve_poll_watchlist: self.resolve_poll_watchlist.clone(),
             resolve_watch_apply_mutex: self.resolve_watch_apply_mutex.clone(),
@@ -277,7 +279,7 @@ impl PolymarketDataClient {
 
                         tokio::select! {
                             () = pause_and_reconcile_resolve_watch_entries(
-                                &resolve_ctx, &selection.pause_condition_ids,
+                                &resolve_ctx, &selection.pause_condition_ids, max_wait_secs,
                             ) => {}
                             () = cancellation.cancelled() => break,
                         }
@@ -293,6 +295,7 @@ impl PolymarketDataClient {
                             &selection.condition_ids,
                             ResolveBatchErrorMode::Continue,
                             false,
+                            true,
                         )
                         .await;
                     }
@@ -383,6 +386,7 @@ impl PolymarketDataClient {
         self.is_connected
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_pending = true;
+        self.reload_instruments = true;
 
         // Hard reset contract: discard all retained reconnect replay state from
         // the previous generation. Callers must rebuild instrument/data
@@ -402,8 +406,6 @@ impl PolymarketDataClient {
         self.pending_resolutions.clear();
         self.deferred_resolutions.rcu(|entries| entries.clear());
         self.instruments = std::sync::Arc::new(AtomicMap::new());
-        self.instrument_update_state =
-            std::sync::Arc::new(Mutex::new(InstrumentUpdateState::default()));
 
         self.new_market_inflight_keys = std::sync::Arc::new(DashMap::new());
         self.pending_resolutions = std::sync::Arc::new(DashMap::new());
@@ -418,6 +420,7 @@ impl PolymarketDataClient {
             self.config.subscribe_new_markets,
         );
         subscriptions.ws_sub_mutex = self.subscriptions.ws_sub_mutex.clone();
+        self.instrument_update_state = subscriptions.instrument_update_state.clone();
         self.subscriptions = subscriptions;
         self.auto_load_scheduled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     }
@@ -534,8 +537,15 @@ impl PolymarketDataClient {
             self.shutdown_errors.push(e.to_string());
         }
 
-        self.subscriptions.book_sync.clear();
-        self.subscriptions.book_integrity.lock().clear();
+        self.subscriptions.book_sync.disconnect();
+        self.subscriptions.book_integrity.lock().retain(|_, state| {
+            if let Some(pending) = state.retain_tick_check() {
+                *state = pending;
+                true
+            } else {
+                false
+            }
+        });
 
         if let Err(e) = self.polybolt_feed.disconnect().await {
             self.shutdown_errors.push(e.to_string());
@@ -1002,7 +1012,11 @@ mod tests {
         client
             .subscriptions
             .book_sync
-            .request_recovery(instrument_id, Instant::now());
+            .request_recovery_if_subscribed(
+                &client.subscriptions.active_delta_subs,
+                instrument_id,
+                Instant::now(),
+            );
         client
             .subscriptions
             .pending_auto_loads
@@ -1053,7 +1067,11 @@ mod tests {
         client
             .subscriptions
             .book_sync
-            .request_recovery(instrument_id, Instant::now());
+            .request_recovery_if_subscribed(
+                &client.subscriptions.active_delta_subs,
+                instrument_id,
+                Instant::now(),
+            );
         client
             .subscriptions
             .pending_auto_loads
@@ -1938,9 +1956,10 @@ mod tests {
         // The live boundary refuses re-application, so no production path recreates this
         let republished = apply_live_instrument(
             &client.subscriptions.closed_condition_ids,
-            &client.instrument_update_state,
+            &client.instrument_update_state.lock(),
             &client.instruments,
             &client.subscriptions.token_meta,
+            true,
             &inst,
             |_| {},
         );
@@ -2052,8 +2071,8 @@ mod tests {
         client.config.resolve_poll_enabled = false;
         client.config.resolve_poll_interval_secs = 1;
 
-        let watched_count = 8usize;
-        let unwatched_count = 5usize;
+        let watched_count = 8_usize;
+        let unwatched_count = 5_usize;
         let mut retired_ids = Vec::new();
 
         for index in 0..watched_count {

@@ -15,7 +15,15 @@
 
 //! Integration tests for Bybit HTTP client using a mock server.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI8, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -70,7 +78,333 @@ use ustr::Ustr;
 
 type SettleCoinQueries = Arc<tokio::sync::Mutex<Vec<(String, Option<String>)>>>;
 
-#[derive(Debug, Clone, Copy)]
+#[rstest]
+#[case(0, "Limit", "PostOnly", Some("Qy000878"))]
+#[case(-1, "Limit", "PostOnly", None)]
+#[case(-1, "Limit", "GTC", None)]
+#[case(-1, "Limit", "IOC", None)]
+#[case(-1, "Limit", "FOK", None)]
+#[case(1, "Limit", "GTC", Some("Qy000878"))]
+#[case(-1, "Market", "IOC", Some("Qy000878"))]
+#[tokio::test]
+async fn test_http_attribution_uses_cached_maker_fee(
+    #[case] maker_fee_bps: i8,
+    #[case] order_type: &str,
+    #[case] time_in_force: &str,
+    #[case] expected_referer: Option<&str>,
+) {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    state.maker_fee_bps.store(maker_fee_bps, Ordering::Relaxed);
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 0);
+    client
+        .request_fee_rates(BybitProductType::Linear, None, None)
+        .await
+        .unwrap();
+    let request = json!({
+        "category":"linear", "symbol":"BTCUSDT", "side":"Buy",
+        "orderType":order_type, "qty":"0.001", "price":"50000", "timeInForce":time_in_force,
+    });
+    client.place_order(&request).await.unwrap();
+    client.clone().place_order(&request).await.unwrap();
+    let submissions = state.order_submissions.lock().await.clone();
+
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(submissions.len(), 2);
+
+    for order in submissions {
+        assert_eq!(order.referer.as_deref(), expected_referer);
+        assert_eq!(order.raw_body, request);
+    }
+}
+
+#[tokio::test]
+async fn test_http_attribution_scopes_fee_rates_by_product_and_option_base() {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Spot, None, None)
+        .await
+        .unwrap();
+    state.maker_fee_bps.store(0, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Option, None, None)
+        .await
+        .unwrap();
+
+    let place = |category: &'static str, symbol: &'static str| {
+        let client = client.clone();
+
+        async move {
+            let order = json!({"category":category, "symbol":symbol, "side":"Buy", "orderType":"Limit",
+                "qty":"0.01", "price":"100", "timeInForce":"GTC"});
+            client.place_order(&order).await.unwrap();
+        }
+    };
+
+    place("spot", "BTCUSDT").await;
+    place("spot", "ETHUSDT").await;
+    place("option", "BTC-31DEC26-50000-C").await;
+
+    state.maker_fee_bps.store(-2, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Option, None, Some("BTC".to_string()))
+        .await
+        .unwrap();
+    place("option", "BTC-31DEC26-50000-P").await;
+    place("option", "ETH-31DEC26-5000-C").await;
+    state.maker_fee_bps.store(1, Ordering::Relaxed);
+    client
+        .request_fee_rates(BybitProductType::Option, None, None)
+        .await
+        .unwrap();
+    place("option", "BTC-31DEC26-50000-P").await;
+
+    let submissions = state.order_submissions.lock().await;
+    let headers: Vec<_> = submissions
+        .iter()
+        .map(|order| order.referer.as_deref())
+        .collect();
+    let broker = Some("Qy000878");
+    assert_eq!(headers, [None, broker, broker, None, broker, broker]);
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 4);
+}
+
+#[rstest]
+#[case(0)]
+#[case(2)]
+#[case(3)]
+#[tokio::test]
+async fn test_http_fee_detection_does_not_queue_orders_and_retries(#[case] failures: usize) {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    state.fee_query_failures.store(failures, Ordering::Relaxed);
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        2,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let request = json!({
+        "category":"linear", "symbol":"BTCUSDT", "side":"Buy",
+        "orderType":"Limit", "qty":"0.001", "price":"50000", "timeInForce":"PostOnly",
+    });
+    tokio::time::timeout(Duration::from_secs(2), client.place_order(&request))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_until_async(
+        || async { state.fee_queries.load(Ordering::Relaxed) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let first = state.order_submissions.lock().await[0].clone();
+    state.fee_query_blocked.store(false, Ordering::Relaxed);
+    state.fee_query_gate.notify_one();
+
+    if failures < 3 {
+        wait_until_async(
+            || async {
+                client.clone().place_order(&request).await.unwrap();
+                state
+                    .order_submissions
+                    .lock()
+                    .await
+                    .last()
+                    .unwrap()
+                    .referer
+                    .is_none()
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+    } else {
+        wait_until_async(
+            || async { state.fee_queries.load(Ordering::Relaxed) == 3 },
+            Duration::from_secs(10),
+        )
+        .await;
+        client.clone().place_order(&request).await.unwrap();
+    }
+
+    let submissions = state.order_submissions.lock().await.clone();
+
+    assert_eq!(first.referer.as_deref(), Some("Qy000878"));
+    assert_eq!(
+        submissions.last().unwrap().referer.as_deref(),
+        if failures < 3 { None } else { Some("Qy000878") }
+    );
+    assert_eq!(
+        state.fee_queries.load(Ordering::Relaxed),
+        (failures + 1).min(3)
+    );
+    assert_eq!(state.fee_query_failures.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_http_attribution_preserves_newer_filtered_fee_after_delayed_category_response() {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let category = BybitProductType::Linear;
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
+
+    let full_request = tokio::spawn({
+        let client = client.clone();
+        async move { client.request_fee_rates(category, None, None).await }
+    });
+
+    wait_until_async(
+        || async { state.fee_queries.load(Ordering::Acquire) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    state.fee_query_blocked.store(false, Ordering::Relaxed);
+    client
+        .request_fee_rates(category, Some("BTCUSDT".to_string()), None)
+        .await
+        .unwrap();
+    state.fee_query_gate.notify_one();
+    full_request.await.unwrap().unwrap();
+    let order = json!({"category":"linear","symbol":"BTCUSDT","side":"Buy","orderType":"Limit","qty":"0.01","price":"100"});
+    client.place_order(&order).await.unwrap();
+
+    let submissions = state.order_submissions.lock().await;
+    assert_eq!(submissions.len(), 1);
+    assert_eq!(submissions[0].referer, None);
+}
+
+#[tokio::test]
+async fn test_http_attribution_recovers_after_canceled_fee_lookup() {
+    let (addr, state) = start_order_capture_test_server().await.unwrap();
+    state.maker_fee_bps.store(-1, Ordering::Relaxed);
+    state.fee_query_blocked.store(true, Ordering::Relaxed);
+    let client = BybitHttpClient::with_credentials(
+        "test-key".to_string(),
+        "test-secret".to_string(),
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let order = json!({"category":"linear", "symbol":"BTCUSDT", "side":"Buy", "orderType":"Limit", "qty":"0.01", "price":"100"});
+    client.place_order(&order).await.unwrap();
+    wait_until_async(
+        || async { state.fee_queries.load(Ordering::Relaxed) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.cancel_all_requests();
+    client.reset_cancellation_token();
+    state.fee_query_blocked.store(false, Ordering::Relaxed);
+    wait_until_async(
+        || async {
+            client.place_order(&order).await.unwrap();
+            state
+                .order_submissions
+                .lock()
+                .await
+                .last()
+                .unwrap()
+                .referer
+                .is_none()
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    state.fee_query_gate.notify_one();
+    assert_eq!(
+        state.order_submissions.lock().await[0].referer.as_deref(),
+        Some("Qy000878")
+    );
+    assert_eq!(state.fee_queries.load(Ordering::Relaxed), 2);
+}
+
+async fn handle_attribution_fee_rates(
+    State(state): State<TestServerState>,
+    Query(params): Query<BybitFeeRateParams>,
+) -> Response {
+    let maker_fee_bps = state.maker_fee_bps.load(Ordering::Relaxed);
+    let blocked = state.fee_query_blocked.load(Ordering::Relaxed);
+    let observation = state.fee_queries.fetch_add(1, Ordering::Release);
+    if blocked {
+        state.fee_query_gate.notified().await;
+    }
+
+    if state
+        .fee_query_failures
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"retCode":10000,"retMsg":"Temporary failure"})),
+        )
+            .into_response();
+    }
+
+    let mut response = load_test_data("http_get_fee_rate.json");
+    if params.category == BybitProductType::Option {
+        response["result"]["list"] =
+            json!([{"symbol":"","baseCoin":"BTC","takerFeeRate":"0.0003"}]);
+    }
+
+    response["time"] = json!(1_704_470_400_123_u64 + observation as u64);
+    response["result"]["list"][0]["makerFeeRate"] =
+        json!(rust_decimal::Decimal::new(i64::from(maker_fee_bps), 4).to_string());
+    Json(response).into_response()
+}
+
+#[derive(Clone, Copy, Debug)]
 enum RequiredInstrumentCachePath {
     Trades,
     FundingRates,
@@ -82,6 +416,7 @@ enum RequiredInstrumentCachePath {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 struct CapturedOrder {
+    referer: Option<String>,
     category: String,
     symbol: String,
     side: String,
@@ -104,6 +439,11 @@ struct CapturedOrder {
 #[allow(dead_code)]
 #[derive(Clone)]
 struct TestServerState {
+    maker_fee_bps: Arc<AtomicI8>,
+    fee_queries: Arc<AtomicUsize>,
+    fee_query_failures: Arc<AtomicUsize>,
+    fee_query_blocked: Arc<AtomicBool>,
+    fee_query_gate: Arc<tokio::sync::Notify>,
     request_count: Arc<tokio::sync::Mutex<usize>>,
     execution_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     wallet_balance_requests: Arc<tokio::sync::Mutex<usize>>,
@@ -119,6 +459,11 @@ struct TestServerState {
 impl Default for TestServerState {
     fn default() -> Self {
         Self {
+            maker_fee_bps: Arc::new(AtomicI8::new(0)),
+            fee_queries: Arc::new(AtomicUsize::new(0)),
+            fee_query_failures: Arc::new(AtomicUsize::new(0)),
+            fee_query_blocked: Arc::new(AtomicBool::new(false)),
+            fee_query_gate: Arc::new(tokio::sync::Notify::new()),
             request_count: Arc::new(tokio::sync::Mutex::new(0)),
             execution_response: Arc::default(),
             wallet_balance_requests: Arc::new(tokio::sync::Mutex::new(0)),
@@ -166,7 +511,7 @@ async fn handle_get_server_time() -> impl IntoResponse {
             "timeNano": "1704470400123456789"
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
 }
 
@@ -187,7 +532,7 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
                     "retMsg": "Invalid category parameter",
                     "result": {},
                     "retExtInfo": {},
-                    "time": 1704470400123i64
+                    "time": 1_704_470_400_123_i64
                 })),
             )
                 .into_response();
@@ -208,7 +553,7 @@ async fn handle_get_klines(query: Query<HashMap<String, String>>) -> impl IntoRe
                 "retMsg": "Missing required parameters",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -228,7 +573,7 @@ async fn handle_get_trades(query: Query<HashMap<String, String>>) -> impl IntoRe
                 "retMsg": "Missing required parameters",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -277,7 +622,7 @@ async fn handle_get_orders(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -295,7 +640,7 @@ async fn handle_get_orders(
                 "retMsg": "Too many requests. Please retry after 1 second.",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -319,7 +664,7 @@ async fn handle_post_order(headers: axum::http::HeaderMap, body: axum::body::Byt
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -334,7 +679,7 @@ async fn handle_post_order(headers: axum::http::HeaderMap, body: axum::body::Byt
                 "retMsg": "Invalid JSON body",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -354,7 +699,7 @@ async fn handle_post_order(headers: axum::http::HeaderMap, body: axum::body::Byt
                 "retMsg": "Missing required order parameters",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -369,7 +714,7 @@ async fn handle_post_order(headers: axum::http::HeaderMap, body: axum::body::Byt
             "orderLinkId": order_req.get("orderLinkId").and_then(|v| v.as_str()).unwrap_or("")
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -392,7 +737,7 @@ async fn handle_post_order_with_capture(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -406,7 +751,7 @@ async fn handle_post_order_with_capture(
                 "retMsg": "Invalid JSON body",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -425,13 +770,16 @@ async fn handle_post_order_with_capture(
                 "retMsg": "Missing required order parameters",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
     }
 
     let captured = CapturedOrder {
+        referer: headers
+            .get("X-Referer")
+            .map(|value| value.to_str().unwrap().to_string()),
         category: order_req
             .get("category")
             .and_then(|v| v.as_str())
@@ -511,7 +859,7 @@ async fn handle_post_order_with_capture(
             "orderLinkId": order_req.get("orderLinkId").and_then(|v| v.as_str()).unwrap_or("")
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -533,7 +881,7 @@ async fn handle_get_wallet_balance(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -559,7 +907,7 @@ async fn handle_get_account_info(headers: axum::http::HeaderMap) -> Response {
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -606,7 +954,7 @@ async fn handle_cancel_order(headers: axum::http::HeaderMap, body: axum::body::B
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -621,7 +969,7 @@ async fn handle_cancel_order(headers: axum::http::HeaderMap, body: axum::body::B
                 "retMsg": "Invalid JSON body",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -636,7 +984,7 @@ async fn handle_cancel_order(headers: axum::http::HeaderMap, body: axum::body::B
                 "retMsg": "Missing required parameters",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -651,7 +999,7 @@ async fn handle_cancel_order(headers: axum::http::HeaderMap, body: axum::body::B
             "orderLinkId": cancel_req.get("orderLinkId").and_then(|v| v.as_str()).unwrap_or("")
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -671,7 +1019,7 @@ async fn handle_batch_cancel_orders(
             "orderLinkId": null
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -690,7 +1038,7 @@ async fn handle_get_positions(headers: axum::http::HeaderMap) -> Response {
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -714,7 +1062,7 @@ async fn handle_get_fee_rate(headers: axum::http::HeaderMap) -> Response {
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -741,7 +1089,7 @@ async fn handle_no_convert_repay(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -756,7 +1104,7 @@ async fn handle_no_convert_repay(
                 "retMsg": "Invalid JSON body",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -771,7 +1119,7 @@ async fn handle_no_convert_repay(
                 "retMsg": "Missing required parameter: coin",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -790,7 +1138,7 @@ async fn handle_no_convert_repay(
             "resultStatus": result_status
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -809,7 +1157,7 @@ async fn handle_repay(headers: axum::http::HeaderMap, body: axum::body::Bytes) -
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -824,7 +1172,7 @@ async fn handle_repay(headers: axum::http::HeaderMap, body: axum::body::Bytes) -
                 "retMsg": "Invalid JSON body",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -843,7 +1191,7 @@ async fn handle_repay(headers: axum::http::HeaderMap, body: axum::body::Bytes) -
             "resultStatus": result_status
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -866,7 +1214,7 @@ async fn handle_get_orders_realtime(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -881,7 +1229,7 @@ async fn handle_get_orders_realtime(
                 "retMsg": "Missing required parameter: category",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -900,7 +1248,7 @@ async fn handle_get_orders_realtime(
                 "retMsg": "Missing some parameters that must be filled in, symbol or settleCoin or baseCoin",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -969,7 +1317,7 @@ async fn handle_get_orders_history_reconciliation(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -984,7 +1332,7 @@ async fn handle_get_orders_history_reconciliation(
                 "retMsg": "Missing required parameter: category",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -1003,7 +1351,7 @@ async fn handle_get_orders_history_reconciliation(
                 "retMsg": "Missing some parameters that must be filled in, symbol or settleCoin or baseCoin",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -1431,7 +1779,7 @@ async fn test_request_fill_reports_excluded_commission_failure(#[case] scenario:
 
     *state.execution_response.lock().await = Some(response);
 
-    let reports = client
+    let result = client
         .request_fill_reports(
             AccountId::from("BYBIT-UNIFIED"),
             BybitProductType::Linear,
@@ -1440,10 +1788,16 @@ async fn test_request_fill_reports_excluded_commission_failure(#[case] scenario:
             None,
             None,
         )
-        .await
-        .unwrap();
+        .await;
 
-    assert_eq!(reports, vec![]);
+    if scenario == "uncached" {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "in-scope historical instruments missing from reconciliation cache"
+        );
+    } else {
+        assert_eq!(result.unwrap(), vec![]);
+    }
 }
 
 #[rstest]
@@ -1812,6 +2166,130 @@ async fn test_instrument_filters_preserved(
 }
 
 #[rstest]
+#[case::beyond_quantity_range("54180000000000", true)]
+#[case::malformed("not-a-quantity", false)]
+#[case::negative("-1", false)]
+#[tokio::test]
+async fn test_instruments_with_unrepresentable_max_order_qty(
+    #[case] max_order_qty: &str,
+    #[case] kept: bool,
+    #[values(
+        BybitProductType::Spot,
+        BybitProductType::Linear,
+        BybitProductType::Inverse,
+        BybitProductType::Option
+    )]
+    product_type: BybitProductType,
+    #[values(false, true)] with_statuses: bool,
+) {
+    let mut response = load_test_data(&format!(
+        "http_get_instruments_{}.json",
+        product_type.as_str(),
+    ));
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let definition = &mut response["result"]["list"][0];
+    let id = InstrumentId::from(format!(
+        "{}{}.BYBIT",
+        definition["symbol"].as_str().unwrap(),
+        product_type.suffix(),
+    ));
+    definition["lotSizeFilter"]["maxOrderQty"] = json!(max_order_qty);
+
+    let app = Router::new().route(
+        "/v5/market/instruments-info",
+        get(move || {
+            let response = response.clone();
+            async move { Json(response) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 60, 0, 1000, 10_000, 5_000, None).unwrap();
+
+    let instruments = if with_statuses {
+        client
+            .request_instruments_with_statuses(product_type)
+            .await
+            .unwrap()
+            .0
+    } else {
+        client
+            .request_instruments(product_type, None, None)
+            .await
+            .unwrap()
+    };
+
+    server.abort();
+
+    let parsed: Vec<_> = instruments
+        .iter()
+        .map(|instrument| (instrument.id(), instrument.max_quantity()))
+        .collect();
+    let expected = if kept { vec![(id, None)] } else { Vec::new() };
+    assert_eq!(parsed, expected);
+}
+
+#[cfg(feature = "high-precision")]
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_keeps_babydogeusdt_spot() {
+    // BABYDOGEUSDT lot size and tick size as Bybit lists them, other fields from the fixture
+    let mut response = load_test_data("http_get_instruments_spot.json");
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let definition = &mut response["result"]["list"][0];
+    definition["symbol"] = json!("BABYDOGEUSDT");
+    definition["baseCoin"] = json!("BABYDOGE");
+    definition["lotSizeFilter"]["basePrecision"] = json!("1");
+    definition["lotSizeFilter"]["minOrderQty"] = json!("1");
+    definition["lotSizeFilter"]["maxOrderQty"] = json!("54180000000000");
+    definition["priceFilter"]["tickSize"] = json!("0.0000000000001");
+
+    let app = Router::new().route(
+        "/v5/market/instruments-info",
+        get(move || {
+            let response = response.clone();
+            async move { Json(response) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 60, 0, 1000, 10_000, 5_000, None).unwrap();
+
+    let instruments = client
+        .request_instruments(
+            BybitProductType::Spot,
+            Some("BABYDOGEUSDT".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(instruments.len(), 1);
+    let instrument = &instruments[0];
+    assert_eq!(
+        instrument.id(),
+        InstrumentId::from("BABYDOGEUSDT-SPOT.BYBIT")
+    );
+    assert_eq!(instrument.price_increment(), Price::from("0.0000000000001"));
+    assert_eq!(instrument.size_increment(), Quantity::from("1"));
+    assert_eq!(instrument.min_quantity(), Some(Quantity::from("1")));
+    assert_eq!(instrument.max_quantity(), None);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_place_order() {
     let (addr, _state) = start_test_server().await.unwrap();
@@ -1938,7 +2416,7 @@ async fn handle_get_orders_realtime_retry(State(state): State<TestServerState>) 
                 "retMsg": "Too many requests. Please retry after 1 second.",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -2913,7 +3391,7 @@ async fn handle_get_orders_realtime_open_only(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -2930,7 +3408,7 @@ async fn handle_get_orders_realtime_open_only(
             "retMsg": "OK",
             "result": { "list": [], "nextPageCursor": "" },
             "retExtInfo": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response();
     }
@@ -2948,7 +3426,7 @@ async fn handle_get_orders_realtime_open_only(
                 "retMsg": "OK",
                 "result": { "list": [], "nextPageCursor": "" },
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             }))
             .into_response();
         }
@@ -3476,7 +3954,7 @@ async fn handle_get_klines_partial_first_page(
                 "retMsg": "Missing required parameters",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -3491,7 +3969,7 @@ async fn handle_get_klines_partial_first_page(
         .unwrap()
         .as_millis() as i64;
 
-    let bar_duration_ms = 60_000i64;
+    let bar_duration_ms = 60_000_i64;
     let partial_bar_start = (now_ms / bar_duration_ms) * bar_duration_ms;
 
     if page == 1 {
@@ -3601,7 +4079,7 @@ fn create_order_capture_test_router(state: TestServerState) -> Router {
         .route("/v5/market/instruments-info", get(handle_get_instruments))
         .route("/v5/order/create", post(handle_post_order_with_capture))
         .route("/v5/order/realtime", get(handle_get_orders))
-        .route("/v5/account/fee-rate", get(handle_get_fee_rate))
+        .route("/v5/account/fee-rate", get(handle_attribution_fee_rates))
         .with_state(state)
 }
 
@@ -4650,7 +5128,7 @@ async fn handle_empty_orders(headers: axum::http::HeaderMap) -> Response {
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -4664,7 +5142,7 @@ async fn handle_empty_orders(headers: axum::http::HeaderMap) -> Response {
             "nextPageCursor": ""
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -4757,7 +5235,7 @@ async fn handle_get_orders_realtime_tp_sl(
                 "retMsg": "Invalid API key",
                 "result": {},
                 "retExtInfo": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -4773,7 +5251,7 @@ async fn handle_get_orders_realtime_tp_sl(
             "retMsg": "OK",
             "result": { "list": [], "nextPageCursor": "" },
             "retExtInfo": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response()
     }
@@ -4906,7 +5384,7 @@ fn require_bybit_auth(headers: &axum::http::HeaderMap) -> Option<Response> {
                     "retMsg": "Invalid API key",
                     "result": {},
                     "retExtInfo": {},
-                    "time": 1700000000000i64
+                    "time": 1_700_000_000_000_i64
                 })),
             )
                 .into_response(),
@@ -5070,7 +5548,7 @@ async fn test_get_sub_members_paged_sends_cursor_and_size() {
     let client = user_test_client(format!("http://{addr}"));
 
     let params = BybitSubMembersPageParamsBuilder::default()
-        .page_size(50u32)
+        .page_size(50_u32)
         .next_cursor("page-token-xyz".to_string())
         .build()
         .unwrap();
@@ -5099,7 +5577,7 @@ async fn test_get_escrow_sub_members_hits_escrow_route() {
     let client = user_test_client(format!("http://{addr}"));
 
     let params = BybitSubMembersPageParamsBuilder::default()
-        .page_size(20u32)
+        .page_size(20_u32)
         .build()
         .unwrap();
 
@@ -5129,7 +5607,7 @@ async fn test_get_sub_api_keys_sends_required_params() {
 
     let params = BybitSubApiKeysParamsBuilder::default()
         .sub_member_id("533285".to_string())
-        .limit(10u32)
+        .limit(10_u32)
         .cursor("next-token".to_string())
         .build()
         .unwrap();
@@ -5334,7 +5812,7 @@ async fn paged_sub_members_handler(
                 "nextCursor": "0"
             },
             "retExtInfo": {},
-            "time": 1760388041006i64
+            "time": 1_760_388_041_006_i64
         })
     } else {
         json!({
@@ -5348,7 +5826,7 @@ async fn paged_sub_members_handler(
                 "nextCursor": "page-2"
             },
             "retExtInfo": {},
-            "time": 1760388041006i64
+            "time": 1_760_388_041_006_i64
         })
     };
     Json(body).into_response()
@@ -5416,7 +5894,7 @@ async fn paged_escrow_sub_members_handler(
                 "nextCursor": "0"
             },
             "retExtInfo": {},
-            "time": 1760388041006i64
+            "time": 1_760_388_041_006_i64
         })
     } else {
         json!({
@@ -5430,7 +5908,7 @@ async fn paged_escrow_sub_members_handler(
                 "nextCursor": "escrow-2"
             },
             "retExtInfo": {},
-            "time": 1760388041006i64
+            "time": 1_760_388_041_006_i64
         })
     };
     Json(body).into_response()
@@ -5497,7 +5975,7 @@ async fn paged_sub_apikeys_handler(
                 "nextPageCursor": ""
             },
             "retExtInfo": {},
-            "time": 1699515251698i64
+            "time": 1_699_515_251_698_i64
         })
     } else {
         json!({
@@ -5511,7 +5989,7 @@ async fn paged_sub_apikeys_handler(
                 "nextPageCursor": "keys-2"
             },
             "retExtInfo": {},
-            "time": 1699515251698i64
+            "time": 1_699_515_251_698_i64
         })
     };
     Json(body).into_response()
@@ -5599,7 +6077,7 @@ async fn handle_withdraw_create(
         "retMsg": "success",
         "result": {"id": "10195"},
         "retExtInfo": {},
-        "time": 1672196571239i64
+        "time": 1_672_196_571_239_i64
     }))
     .into_response();
 
@@ -5646,7 +6124,7 @@ async fn handle_withdraw_query_record(
             "nextPageCursor": ""
         },
         "retExtInfo": {},
-        "time": 1750777316807i64
+        "time": 1_750_777_316_807_i64
     }))
     .into_response()
 }
@@ -5748,7 +6226,7 @@ async fn test_withdraw_sends_optional_fields() {
 
 #[rstest]
 #[tokio::test]
-async fn test_withdraw_retry_resends_same_request_id() {
+async fn test_withdraw_with_request_id_is_sent_once() {
     let (addr, state) = start_withdraw_server(1).await;
     let client = BybitRawHttpClient::with_credentials(
         "test_api_key".to_string(),
@@ -5773,18 +6251,17 @@ async fn test_withdraw_retry_resends_same_request_id() {
         .request_id("retry123".to_string())
         .build()
         .unwrap();
-    let response = client.withdraw(&params).await.unwrap();
+    let result = client.withdraw(&params).await;
 
-    assert_eq!(response.result.id, "10195");
-
+    assert!(result.is_err());
     let bodies = state.bodies.lock().await.clone();
-    assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["requestId"], "retry123");
 }
 
 #[rstest]
 #[tokio::test]
-async fn test_withdraw_without_request_id_does_not_retry() {
+async fn test_withdraw_without_request_id_is_sent_once() {
     let (addr, state) = start_withdraw_server(1).await;
     let client = BybitRawHttpClient::with_credentials(
         "test_api_key".to_string(),
@@ -6227,4 +6704,110 @@ async fn start_position_report_server(
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     wait_for_server(addr, "/v5/market/time").await;
     (addr, state)
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_state_changing_http_commands_are_sent_once() {
+    let hits = Arc::new(tokio::sync::Mutex::new(HashMap::<String, usize>::new()));
+
+    let app = Router::new().fallback({
+        let hits = hits.clone();
+        move |request: axum::extract::Request| {
+            let hits = hits.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                *hits.lock().await.entry(path).or_insert(0) += 1;
+                (StatusCode::INTERNAL_SERVER_ERROR, "unavailable")
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = BybitHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(base_url),
+        5,
+        2,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let instruments: BybitInstrumentLinearResponse =
+        serde_json::from_value(load_test_data("http_get_instruments_linear.json")).unwrap();
+    let definition = instruments
+        .result
+        .list
+        .into_iter()
+        .find(|definition| definition.symbol == "BTCUSDT")
+        .unwrap();
+    let instrument = parse_linear_instrument(&definition, 0.into(), 0.into()).unwrap();
+    let instrument_id = instrument.id();
+    client.cache_instrument(instrument);
+
+    let account_id = AccountId::new("BYBIT-001");
+
+    let assert_one = |path: &str, counts: &HashMap<String, usize>| {
+        assert_eq!(counts.get(path).copied().unwrap_or(0), 1, "{path}");
+    };
+
+    client
+        .place_order(&json!({"category": "linear", "symbol": "BTCUSDT"}))
+        .await
+        .unwrap_err();
+    client
+        .cancel_order(
+            account_id,
+            BybitProductType::Linear,
+            instrument_id,
+            Some(ClientOrderId::from("O-1")),
+            Some(VenueOrderId::from("venue-1")),
+        )
+        .await
+        .unwrap_err();
+    client
+        .modify_order(
+            account_id,
+            BybitProductType::Linear,
+            instrument_id,
+            Some(ClientOrderId::from("O-1")),
+            Some(VenueOrderId::from("venue-1")),
+            Some(Quantity::from("0.001")),
+            Some(Price::from("100")),
+            None,
+        )
+        .await
+        .unwrap_err();
+    client
+        .cancel_all_orders(account_id, BybitProductType::Linear, instrument_id)
+        .await
+        .unwrap_err();
+    client
+        .borrow_spot("USDT", Quantity::from("1"))
+        .await
+        .unwrap_err();
+    client
+        .repay_spot_borrow("USDT", Some(Quantity::from("1")))
+        .await
+        .unwrap_err();
+    client.get_server_time().await.unwrap_err();
+
+    let counts = hits.lock().await;
+    assert_one("/v5/order/create", &counts);
+    assert_one("/v5/order/cancel", &counts);
+    assert_one("/v5/order/amend", &counts);
+    assert_one("/v5/order/cancel-all", &counts);
+    assert_one("/v5/account/borrow", &counts);
+    assert_one("/v5/account/no-convert-repay", &counts);
+    assert!(
+        counts.get("/v5/market/time").copied().unwrap_or(0) > 1,
+        "a read must still retry, counts={counts:?}"
+    );
 }

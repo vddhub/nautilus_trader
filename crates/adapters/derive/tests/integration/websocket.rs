@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Integration tests for the Derive WebSocket client against an axum mock
-//! server. Reuses the SESSION_KEY_HEX / TEST_WALLET constants from
+//! server. Reuses the `SESSION_KEY_HEX` / `TEST_WALLET` constants from
 //! `derive/tests/integration/http.rs`.
 
 use std::{
@@ -192,15 +192,10 @@ async fn reply_login(
         json!({"id": id, "result": result})
     };
 
-    if socket
+    socket
         .send(Message::Text(reply.to_string().into()))
         .await
-        .is_err()
-    {
-        return false;
-    }
-
-    true
+        .is_ok()
 }
 
 async fn reply_subscribe(
@@ -314,15 +309,10 @@ async fn reply_unsubscribe(
 
     let reply = json!({"id": id, "result": result});
 
-    if socket
+    socket
         .send(Message::Text(reply.to_string().into()))
         .await
-        .is_err()
-    {
-        return false;
-    }
-
-    true
+        .is_ok()
 }
 
 async fn reply_private(
@@ -373,15 +363,10 @@ async fn reply_private(
 
     let reply = json!({"id": id, "result": result});
 
-    if socket
+    socket
         .send(Message::Text(reply.to_string().into()))
         .await
-        .is_err()
-    {
-        return false;
-    }
-
-    true
+        .is_ok()
 }
 
 async fn subscription_reply(

@@ -840,6 +840,7 @@ impl BlockchainHttpRpcClient {
         let parsed =
             serde_json::from_slice::<RpcNodeHttpResponse<serde_json::Value>>(bytes.as_ref())
                 .map_err(|_| anyhow::anyhow!("Failed to parse debug_traceTransaction response"))?;
+
         if parsed.jsonrpc.is_none()
             && let (Some(code), Some(_)) = (parsed.code, parsed.message)
         {
@@ -1185,7 +1186,7 @@ pub(crate) mod tests {
 
         let chain_id = client.chain_id().await.unwrap();
 
-        assert_eq!(chain_id, 42_161);
+        assert_eq!(chain_id, 42161);
         assert_eq!(state.recorded_requests().len(), 1);
     }
 
@@ -1760,7 +1761,7 @@ pub(crate) mod tests {
             .estimate_gas(
                 &address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
                 &address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
-                U256::from(1_000_000_000_000_000_000u64),
+                U256::from(1_000_000_000_000_000_000_u64),
                 &[0xd0, 0xe3, 0x0d, 0xb0],
             )
             .await

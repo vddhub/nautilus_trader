@@ -22,10 +22,24 @@ use std::{collections::HashMap, sync::Arc};
 
 use ahash::AHashMap;
 use anyhow::Context;
-use arrow::{datatypes::Schema, record_batch::RecordBatch};
-use nautilus_serialization::arrow::{KEY_IDENTIFIER, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION};
+use arrow::{
+    array::UInt64Array,
+    compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch},
+    datatypes::{Metadata, Schema},
+    record_batch::RecordBatch,
+};
+#[cfg(feature = "cloud")]
+use nautilus_core::consts::NAUTILUS_USER_AGENT;
+use nautilus_serialization::arrow::{
+    KEY_IDENTIFIER, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, U64ColumnRef,
+};
+#[cfg(feature = "cloud")]
 use object_store::{
-    ObjectStore, ObjectStoreExt, PutMode, PutOptions, buffered::BufReader, path::Path as ObjectPath,
+    ClientConfigKey, aws::AmazonS3ConfigKey, azure::AzureConfigKey, gcp::GoogleConfigKey,
+};
+use object_store::{
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, buffered::BufReader,
+    path::Path as ObjectPath,
 };
 use parquet::{
     arrow::{
@@ -43,6 +57,7 @@ use parquet::{
 };
 use url::Url;
 
+use super::consolidation_state;
 pub(crate) use crate::common::paths::file_uri_to_native_path;
 pub use crate::common::paths::normalize_path_to_uri;
 
@@ -119,6 +134,7 @@ pub async fn write_batches_to_object_store(
         max_row_group_size,
         key_value_metadata,
         PutMode::Overwrite,
+        None,
     )
     .await
 }
@@ -139,10 +155,15 @@ pub(crate) async fn write_batches_to_object_store_create(
         max_row_group_size,
         key_value_metadata,
         PutMode::Create,
+        None,
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private writer keeps storage mode and footer identity separate"
+)]
 async fn write_batches_to_object_store_with_mode(
     batches: &[RecordBatch],
     object_store: Arc<dyn ObjectStore>,
@@ -151,6 +172,7 @@ async fn write_batches_to_object_store_with_mode(
     max_row_group_size: Option<usize>,
     key_value_metadata: Option<Vec<KeyValue>>,
     put_mode: PutMode,
+    created_by: Option<String>,
 ) -> anyhow::Result<()> {
     let Some(first) = batches.first() else {
         anyhow::bail!("Cannot write Parquet file {path} with no record batches");
@@ -168,6 +190,10 @@ async fn write_batches_to_object_store_with_mode(
         ))
         .set_sorting_columns(sorting_columns)
         .set_key_value_metadata(key_value_metadata);
+
+    if let Some(created_by) = created_by {
+        props_builder = props_builder.set_created_by(created_by);
+    }
 
     if schema.index_of(KEY_IDENTIFIER).is_ok() {
         props_builder =
@@ -308,18 +334,87 @@ pub async fn combine_parquet_files_from_object_store(
     max_row_group_size: Option<usize>,
     deduplicate: Option<bool>,
 ) -> anyhow::Result<()> {
-    if file_paths.len() <= 1 {
+    let Some(merged) =
+        read_combined_batches(object_store.clone(), &file_paths, deduplicate).await?
+    else {
         return Ok(());
+    };
+
+    write_batches_to_object_store(
+        &merged.batches,
+        object_store.clone(),
+        new_file_path,
+        compression,
+        max_row_group_size,
+        None,
+    )
+    .await?;
+
+    for source in merged.sources {
+        if source.location != *new_file_path {
+            object_store.delete(&source.location).await?;
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn consolidate_parquet_files_from_object_store(
+    object_store: Arc<dyn ObjectStore>,
+    file_paths: Vec<ObjectPath>,
+    new_file_path: &ObjectPath,
+    compression: Option<Compression>,
+    max_row_group_size: Option<usize>,
+    deduplicate: Option<bool>,
+) -> anyhow::Result<()> {
+    let Some(merged) =
+        read_combined_batches(object_store.clone(), &file_paths, deduplicate).await?
+    else {
+        return Ok(());
+    };
+
+    let created_by =
+        consolidation_state::begin(&object_store, new_file_path, &merged.sources).await?;
+    write_batches_to_object_store_with_mode(
+        &merged.batches,
+        object_store.clone(),
+        new_file_path,
+        compression,
+        max_row_group_size,
+        None,
+        PutMode::Overwrite,
+        Some(created_by),
+    )
+    .await?;
+    let directory = new_file_path.parent().unwrap_or_default();
+    consolidation_state::recover(&object_store, &directory).await
+}
+
+struct MergedParquet {
+    batches: Vec<RecordBatch>,
+    sources: Vec<ObjectMeta>,
+}
+
+async fn read_combined_batches(
+    object_store: Arc<dyn ObjectStore>,
+    file_paths: &[ObjectPath],
+    deduplicate: Option<bool>,
+) -> anyhow::Result<Option<MergedParquet>> {
+    if file_paths.len() <= 1 {
+        return Ok(None);
     }
 
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut schema_with_metadata: Option<Arc<arrow::datatypes::Schema>> = None;
     let mut schema_source: Option<&ObjectPath> = None;
     let mut field_metadata_sources = HashMap::new();
+    let mut sources = Vec::with_capacity(file_paths.len());
 
     // Read all files from object store
-    for path in &file_paths {
-        let data = object_store.get(path).await?.bytes().await?;
+    for path in file_paths {
+        let object = object_store.get(path).await?;
+        sources.push(object.meta.clone());
+        let data = object.bytes().await?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(data)?;
 
         let candidate_schema = builder.schema().clone();
@@ -358,12 +453,11 @@ pub async fn combine_parquet_files_from_object_store(
     // Re-apply the preserved schema metadata to all collected batches so that
     // write_batches_to_object_store (which uses batches[0].schema()) can encode
     // the correct Arrow schema metadata into the combined output file.
-    if let Some(schema) = &schema_with_metadata {
-        all_batches = all_batches
-            .into_iter()
-            .map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()))
-            .collect::<Result<Vec<_>, _>>()?;
-    }
+    let schema = schema_with_metadata.expect("non-empty source files provide a schema");
+    all_batches = all_batches
+        .into_iter()
+        .map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()))
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Deduplicate rows if requested
     let batches_to_write = if deduplicate.unwrap_or(false) {
@@ -372,28 +466,75 @@ pub async fn combine_parquet_files_from_object_store(
         all_batches
     };
 
-    // Write combined batches to new location
-    write_batches_to_object_store(
-        &batches_to_write,
-        object_store.clone(),
-        new_file_path,
-        compression,
-        max_row_group_size,
-        None,
-    )
-    .await?;
+    let batches_to_write = sort_consolidation_batches(batches_to_write)?;
+    Ok(Some(MergedParquet {
+        batches: batches_to_write,
+        sources,
+    }))
+}
 
-    // Remove the merged files
-    for path in &file_paths {
-        if path != new_file_path {
-            object_store.delete(path).await?;
+fn sort_consolidation_batches(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(first) = batches.first() else {
+        return Ok(batches);
+    };
+
+    if first.column_by_name("ts_init").is_none() {
+        return Ok(batches);
+    }
+
+    let mut previous = 0;
+    let mut ordered = true;
+
+    for batch in &batches {
+        let array = batch
+            .column_by_name("ts_init")
+            .expect("consistent batch schema");
+        let timestamps = U64ColumnRef::try_from_array(array.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("Unsupported consolidation ts_init type"))?;
+
+        for row in 0..batch.num_rows() {
+            let timestamp = timestamps
+                .value(row)
+                .ok_or_else(|| anyhow::anyhow!("Invalid consolidation ts_init value"))?;
+            ordered &= previous <= timestamp;
+            previous = timestamp;
         }
     }
 
-    Ok(())
+    if ordered {
+        return Ok(batches);
+    }
+
+    let schema = first.schema();
+    let batch = concat_batches(&schema, &batches)?;
+    let original_index = Arc::new(UInt64Array::from_iter_values(0..batch.num_rows() as u64));
+
+    let options = Some(SortOptions {
+        descending: false,
+        nulls_first: false,
+    });
+
+    let indices = lexsort_to_indices(
+        &[
+            SortColumn {
+                values: batch
+                    .column_by_name("ts_init")
+                    .expect("ts_init exists")
+                    .clone(),
+                options,
+            },
+            SortColumn {
+                values: original_index,
+                options,
+            },
+        ],
+        None,
+    )?;
+
+    Ok(vec![take_record_batch(&batch, &indices)?])
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsolidationSchemaSource {
     Current,
     Candidate,
@@ -469,12 +610,12 @@ fn reconcile_consolidation_schema_with_sources(
         metadata
     };
 
-    let is_precision_fallback = |metadata: &HashMap<String, String>| {
+    let is_precision_fallback = |metadata: &Metadata| {
         metadata.get(KEY_PRICE_PRECISION).map(String::as_str) == Some("0")
             && metadata.get(KEY_SIZE_PRECISION).map(String::as_str) == Some("0")
     };
 
-    let has_precision = |metadata: &HashMap<String, String>| {
+    let has_precision = |metadata: &Metadata| {
         metadata.contains_key(KEY_PRICE_PRECISION) && metadata.contains_key(KEY_SIZE_PRECISION)
     };
 
@@ -762,15 +903,20 @@ fn create_s3_store(
     let (url, path) = parse_url_and_path(uri)?;
     let bucket = extract_host(&url, "Invalid S3 URI: missing bucket")?;
 
-    let mut builder = object_store::aws::AmazonS3Builder::new().with_bucket_name(&bucket);
+    let mut builder = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name(&bucket)
+        .with_config(
+            AmazonS3ConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
         for (key, value) in options {
             // The `object_store` parser lacks the legacy fsspec `key` and `secret` names
             let config_key = match key.as_str() {
-                "key" => object_store::aws::AmazonS3ConfigKey::AccessKeyId,
-                "secret" => object_store::aws::AmazonS3ConfigKey::SecretAccessKey,
+                "key" => AmazonS3ConfigKey::AccessKeyId,
+                "secret" => AmazonS3ConfigKey::SecretAccessKey,
                 _ => key.parse()?,
             };
             builder = builder.with_config(config_key, value);
@@ -790,13 +936,17 @@ fn create_gcs_store(
     let (url, path) = parse_url_and_path(uri)?;
     let bucket = extract_host(&url, "Invalid GCS URI: missing bucket")?;
 
-    let mut builder = object_store::gcp::GoogleCloudStorageBuilder::new().with_bucket_name(&bucket);
+    let mut builder = object_store::gcp::GoogleCloudStorageBuilder::new()
+        .with_bucket_name(&bucket)
+        .with_config(
+            GoogleConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
         for (key, value) in options {
-            builder =
-                builder.with_config(key.parse::<object_store::gcp::GoogleConfigKey>()?, value);
+            builder = builder.with_config(key.parse::<GoogleConfigKey>()?, value);
         }
     }
 
@@ -813,8 +963,12 @@ fn create_azure_store(
     let (url, path) = parse_url_and_path(uri)?;
     let container = extract_host(&url, "Invalid Azure URI: missing container")?;
 
-    let mut builder =
-        object_store::azure::MicrosoftAzureBuilder::new().with_container_name(container);
+    let mut builder = object_store::azure::MicrosoftAzureBuilder::new()
+        .with_container_name(container)
+        .with_config(
+            AzureConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
@@ -849,7 +1003,11 @@ fn create_abfs_store(
 
     let mut builder = object_store::azure::MicrosoftAzureBuilder::new()
         .with_account(account)
-        .with_container_name(container);
+        .with_container_name(container)
+        .with_config(
+            AzureConfigKey::Client(ClientConfigKey::UserAgent),
+            NAUTILUS_USER_AGENT,
+        );
 
     // Apply storage options if provided (same as Azure store)
     if let Some(options) = storage_options {
@@ -867,7 +1025,7 @@ fn apply_azure_storage_options(
     options: AHashMap<String, String>,
 ) -> anyhow::Result<object_store::azure::MicrosoftAzureBuilder> {
     for (key, value) in options {
-        builder = builder.with_config(key.parse::<object_store::azure::AzureConfigKey>()?, value);
+        builder = builder.with_config(key.parse::<AzureConfigKey>()?, value);
     }
 
     Ok(builder)
@@ -885,12 +1043,14 @@ fn create_http_store(
         .trim_end_matches('/')
         .to_string();
 
-    let mut builder = object_store::http::HttpBuilder::new().with_url(base_url);
+    let mut builder = object_store::http::HttpBuilder::new()
+        .with_url(base_url)
+        .with_config(ClientConfigKey::UserAgent, NAUTILUS_USER_AGENT);
 
     // Apply storage options if provided
     if let Some(options) = storage_options {
         for (key, value) in options {
-            builder = builder.with_config(key.parse::<object_store::ClientConfigKey>()?, value);
+            builder = builder.with_config(key.parse::<ClientConfigKey>()?, value);
         }
     }
 
@@ -945,6 +1105,65 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::common::paths::escape_local_file_uri;
+
+    #[rstest]
+    #[tokio::test]
+    async fn combine_accepts_an_output_outside_the_source_directory() {
+        use futures::TryStreamExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt64,
+            false,
+        )]));
+
+        let paths = [
+            ObjectPath::from("inputs/one.parquet"),
+            ObjectPath::from("inputs/two.parquet"),
+        ];
+
+        for (path, value) in paths.iter().zip([11, 22]) {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![value]))],
+            )
+            .unwrap();
+            write_batches_to_object_store(&[batch], store.clone(), path, None, None, None)
+                .await
+                .unwrap();
+        }
+
+        let target = ObjectPath::from("outputs/combined.parquet");
+        combine_parquet_files_from_object_store(
+            store.clone(),
+            paths.to_vec(),
+            &target,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (batches, actual_schema) = read_parquet_from_object_store(store.clone(), &target)
+            .await
+            .unwrap();
+        let actual = concat_batches(&actual_schema, &batches).unwrap();
+        let expected =
+            RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![11, 22]))]).unwrap();
+        let remaining = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|meta| &meta.location)
+                .collect::<Vec<_>>(),
+            vec![&target]
+        );
+    }
 
     fn consolidation_depth_schema(
         price_precision: &str,
@@ -1455,12 +1674,12 @@ mod tests {
                 (
                     "ts_event".to_string(),
                     None,
-                    vec![Encoding::RLE, Encoding::DELTA_BINARY_PACKED],
+                    vec![Encoding::DELTA_BINARY_PACKED],
                 ),
                 (
                     "ts_init".to_string(),
                     None,
-                    vec![Encoding::RLE, Encoding::DELTA_BINARY_PACKED],
+                    vec![Encoding::DELTA_BINARY_PACKED],
                 ),
             ],
         );
@@ -1499,6 +1718,25 @@ mod tests {
                 "data/quotes/EURUSD.SIM/file.parquet",
             ),
             "file:///C:/data/catalog/data/quotes/EURUSD.SIM/file.parquet",
+        );
+    }
+
+    #[rstest]
+    #[case::hash(
+        "file:///C:/data/C# work",
+        "file:///C:/data/C%23%20work/data/bars/file.parquet"
+    )]
+    #[case::percent_escape("file:///tmp/a%20b", "file:///tmp/a%2520b/data/bars/file.parquet")]
+    #[case::question_mark("file:///tmp/a?b", "file:///tmp/a%3Fb/data/bars/file.parquet")]
+    fn append_path_to_file_uri_keeps_escaped_local_root(
+        #[case] base: &str,
+        #[case] expected: &str,
+    ) {
+        let base = escape_local_file_uri(base);
+
+        assert_eq!(
+            append_path_to_file_uri(&base, "data/bars/file.parquet"),
+            expected,
         );
     }
 
@@ -1696,19 +1934,24 @@ mod tests {
             head.contains("authorization: AWS4-HMAC-SHA256 Credential=TESTKEYID/"),
             "{head}"
         );
+        assert!(head.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
     }
 
+    #[rstest]
+    #[case::default(None, NAUTILUS_USER_AGENT)]
+    #[case::caller_override(Some("nautilus-catalog-test"), "nautilus-catalog-test")]
     #[tokio::test]
     #[cfg(feature = "cloud")]
-    async fn test_create_object_store_http_applies_client_option() {
+    async fn test_create_object_store_http_user_agent(
+        #[case] user_agent: Option<&str>,
+        #[case] expected: &str,
+    ) {
         let (endpoint, server) = capture_request_head();
-        let options = AHashMap::from([
-            ("allow_http".to_string(), "true".to_string()),
-            (
-                "user_agent".to_string(),
-                "nautilus-catalog-test".to_string(),
-            ),
-        ]);
+        let mut options = AHashMap::from([("allow_http".to_string(), "true".to_string())]);
+        if let Some(user_agent) = user_agent {
+            options.insert("user_agent".to_string(), user_agent.to_string());
+        }
+
         let (store, base_path, _) =
             create_object_store_from_path(&format!("{endpoint}/path"), Some(options)).unwrap();
 
@@ -1723,14 +1966,43 @@ mod tests {
         let head = server.join().unwrap();
         assert_eq!(head.lines().next(), Some("HEAD /path/probe HTTP/1.1"));
         assert!(
-            head.contains("user-agent: nautilus-catalog-test\r\n"),
+            head.contains(&format!("\r\nuser-agent: {expected}\r\n")),
             "{head}"
         );
     }
 
     #[tokio::test]
     #[cfg(feature = "cloud")]
-    async fn test_create_object_store_azure_sends_sas_token_signature_encoded_once() {
+    async fn test_create_object_store_gcs_user_agent() {
+        let (endpoint, server) = capture_request_head();
+        let options = AHashMap::from([
+            ("base_url".to_string(), endpoint),
+            ("bearer_token".to_string(), "test-token".to_string()),
+        ]);
+        let (store, base_path, _) =
+            create_object_store_from_path("gs://bucket/path", Some(options)).unwrap();
+
+        let result = store
+            .head(&ObjectPath::from(format!("{base_path}/probe")))
+            .await;
+
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        let head = server.join().unwrap();
+        assert_eq!(
+            head.lines().next(),
+            Some("HEAD /bucket/path%2Fprobe HTTP/1.1")
+        );
+        assert!(head.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
+    }
+
+    #[rstest]
+    #[case::az("az://container/path")]
+    #[case::abfs("abfs://container@account.dfs.core.windows.net/path")]
+    #[tokio::test]
+    #[cfg(feature = "cloud")]
+    async fn test_create_object_store_azure_sends_sas_token_signature_encoded_once(
+        #[case] uri: &str,
+    ) {
         let (endpoint, server) = capture_request_head();
         let options = AHashMap::from([
             ("account_name".to_string(), "account".to_string()),
@@ -1741,8 +2013,7 @@ mod tests {
                 "sv=2022-11-02&se=2030-01-01T00:00:00Z&sig=abc%2Bdef%3D".to_string(),
             ),
         ]);
-        let (store, base_path, _) =
-            create_object_store_from_path("az://container/path", Some(options)).unwrap();
+        let (store, base_path, _) = create_object_store_from_path(uri, Some(options)).unwrap();
 
         let result = store
             .head(&ObjectPath::from(format!("{base_path}/probe")))
@@ -1760,6 +2031,7 @@ mod tests {
                  &sig=abc%2Bdef%3D HTTP/1.1"
             )
         );
+        assert!(head.contains(&format!("\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\n")));
     }
 
     #[rstest]

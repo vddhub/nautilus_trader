@@ -24,7 +24,9 @@
 //! delete nothing. Other `price_change` batches remain wire-faithful.
 //!
 //! For book-delta output, both modes ignore snapshots and price changes older than the retained mark.
-//! A book-delta unsubscribe, shard reconnect, or tick-size change resets it; recovery cycles retain it.
+//! A recovery snapshot can cover the newest withheld update by matching its non-empty hash.
+//! Recovery cycles retain the mark. A reconnect or disconnect keeps the published timestamp
+//! while a tick change awaits a replacement snapshot.
 //! Only snapshots with complete hash inputs can be verified. With `compute_effective_deltas`
 //! enabled, snapshots emit only the net diff against published state; an empty diff emits nothing.
 //! An epoch reset requires a full snapshot reseed. In effective mode,
@@ -68,7 +70,7 @@ use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
-    types::Quantity,
+    types::{Price, Quantity},
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -77,17 +79,22 @@ use super::{
     NEW_MARKET_EMPTY_RECHECK_DELAY, NEW_MARKET_EMPTY_RECHECK_MAX_ATTEMPTS,
     effective_deltas::apply_snapshot_and_diff,
     instruments::{
-        InstrumentUpdateState, TokenMeta, apply_live_instrument, apply_live_instrument_locked,
+        InstrumentUpdateState, SelectedInstrument, TokenMeta, apply_live_instrument,
+        apply_live_instrument_locked, select_current_instrument,
     },
+    runtime::is_instrument_expired_and_not_reported_open,
     spawn_task,
 };
 use crate::{
-    book::{BookSequenceOutcome, integrity::BookIntegrity},
+    book::{
+        BookSequenceOutcome,
+        integrity::{BookIntegrity, SnapshotRejection},
+    },
     common::{
         consts::{MARKET_VERSION_KEY, SUPPORTED_MARKET_VERSION},
         parse::validate_outcome_ids,
     },
-    filters::InstrumentFilter,
+    filters::{InstrumentFilter, market_closed},
     http::{
         error::Error as HttpError, gamma::PolymarketGammaHttpClient,
         parse::rebuild_instrument_with_tick_size, query::GetGammaMarketsParams,
@@ -136,6 +143,7 @@ pub(super) struct WsMessageContext {
     pub(super) instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     pub(super) instrument_update_state: Arc<Mutex<InstrumentUpdateState>>,
     pub(super) gamma_client: PolymarketGammaHttpClient,
+    pub(super) clob_client: crate::http::clob::PolymarketClobPublicClient,
     pub(super) filters: Vec<Arc<dyn InstrumentFilter>>,
     pub(super) resolve_poll_watchlist: Arc<ResolveWatchlist>,
     pub(super) resolve_watch_apply_mutex: Arc<Mutex<()>>,
@@ -270,13 +278,19 @@ fn handle_book_reconnect(ctx: &WsMessageContext, shard_id: Option<usize>) {
         return;
     }
 
+    let mut integrity = ctx.subscriptions.book_integrity.lock();
     for instrument_id in &instrument_ids {
-        ctx.subscriptions
-            .book_integrity
-            .lock()
-            .remove(instrument_id);
+        if let Some(pending) = integrity
+            .remove(instrument_id)
+            .and_then(|state| state.retain_tick_check())
+        {
+            integrity.insert(*instrument_id, pending);
+        }
+
         ctx.subscriptions.order_books.remove(instrument_id);
     }
+
+    drop(integrity);
 
     let now = Instant::now();
     ctx.subscriptions.book_sync.reset_for_instruments(
@@ -328,25 +342,11 @@ fn start_book_recovery(ctx: &WsMessageContext, instrument_id: InstrumentId) {
     );
 }
 
-/// Requests a fresh book snapshot for `instrument_id`, starting a recovery
-/// task when this call wins the request.
-fn request_book_recovery(ctx: &WsMessageContext, instrument_id: InstrumentId, reason: &str) {
-    let outcome = ctx.subscriptions.book_sync.request_recovery_if_subscribed(
-        &ctx.subscriptions.active_delta_subs,
-        instrument_id,
-        Instant::now(),
-    );
-
-    if outcome == BookSequenceOutcome::Recover {
-        log::debug!("Resyncing book for {instrument_id} {reason}");
-        start_book_recovery(ctx, instrument_id);
-    }
-}
-
 fn reject_book_snapshot(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
     error: PolymarketWsError,
+    reason: &str,
 ) {
     let outcome = ctx.subscriptions.book_sync.reject_snapshot_if_subscribed(
         &ctx.subscriptions.active_delta_subs,
@@ -356,6 +356,7 @@ fn reject_book_snapshot(
     );
 
     if outcome == BookSequenceOutcome::Recover {
+        log::debug!("Resyncing book for {instrument_id} {reason}");
         start_book_recovery(ctx, instrument_id);
     }
 }
@@ -382,6 +383,12 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 Ok(timestamp) => timestamp,
                 Err(e) => {
                     log::error!("Failed to parse book snapshot timestamp: {e}");
+                    reject_book_snapshot(
+                        ctx,
+                        instrument_id,
+                        PolymarketWsError::InvalidSnapshot(e.to_string()),
+                        "after invalid snapshot timestamp",
+                    );
                     return;
                 }
             };
@@ -397,16 +404,70 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             }
 
             let mut integrity = ctx.subscriptions.book_integrity.lock();
-            let mut state = ctx
+
+            let Some(meta) = ctx
                 .subscriptions
-                .active_delta_subs
-                .contains(&instrument_id)
-                .then(|| integrity.entry(instrument_id).or_default());
+                .token_meta
+                .get(&token_id)
+                .map(|meta| *meta)
+            else {
+                return;
+            };
+
+            let mut state = if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
+                Some(integrity.entry(instrument_id).or_default())
+            } else {
+                integrity.get_mut(&instrument_id)
+            };
 
             if let Some(state) = state.as_mut()
-                && state.is_stale(ts_event)
+                && let Some(book) = ctx.subscriptions.order_books.get(&instrument_id)
             {
-                return;
+                state.record_publication(book.ts_last);
+            }
+
+            let rejection = state.as_deref().and_then(|state| {
+                let prices = snap
+                    .bids
+                    .iter()
+                    .chain(&snap.asks)
+                    .map(|level| level.price.as_str());
+                state.snapshot_rejection(
+                    ts_event,
+                    snap.hash.as_deref(),
+                    snap.tick_size.as_deref(),
+                    prices,
+                    || {
+                        ctx.subscriptions.book_sync.book_gated(instrument_id)
+                            || !ctx
+                                .subscriptions
+                                .book_sync
+                                .has_accepted_snapshot(instrument_id)
+                    },
+                )
+            });
+
+            match rejection {
+                Some(SnapshotRejection::Stale) => {
+                    ctx.subscriptions
+                        .book_sync
+                        .reject_stale_snapshot_if_subscribed(
+                            &ctx.subscriptions.active_delta_subs,
+                            instrument_id,
+                        );
+                    return;
+                }
+                Some(SnapshotRejection::Recover(reason)) => {
+                    drop(integrity);
+                    reject_book_snapshot(
+                        ctx,
+                        instrument_id,
+                        PolymarketWsError::InvalidSnapshot(reason.into()),
+                        "after rejected tick-recovery snapshot",
+                    );
+                    return;
+                }
+                None => {}
             }
 
             let verified = match verify_book_snapshot_hash(
@@ -418,7 +479,8 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 Err(e) => {
                     log::error!("Rejected book snapshot for {instrument_id}: {e}");
 
-                    if state.is_some() {
+                    if let Some(state) = state {
+                        state.rearm_tick_check();
                         ctx.subscriptions.order_books.remove(&instrument_id);
                     }
 
@@ -427,6 +489,7 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         ctx,
                         instrument_id,
                         PolymarketWsError::InvalidSnapshot(e.to_string()),
+                        "after snapshot hash verification failure",
                     );
                     return;
                 }
@@ -502,14 +565,12 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
                             if let Some(state) = state.as_mut() {
                                 state.observe(ts_event);
-                                state.accept_snapshot(verified);
+                                state.record_publication(ts_event);
+                                state.accept_snapshot(ts_event, verified);
                             }
 
                             if let Some(deltas) = emit {
-                                let data: NautilusData = deltas.into();
-                                if let Err(e) = ctx.data_sender.send(DataEvent::Data(data)) {
-                                    log::error!("Failed to emit book deltas: {e}");
-                                }
+                                publish_book_deltas(&ctx.data_sender, deltas, state);
                             }
                         }
                     }
@@ -517,9 +578,12 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                         // The snapshot could not seed the book; without an
                         // accepted snapshot the book stays gated inside the
                         // current episode.
-                        request_book_recovery(
+                        reject_book_snapshot(
                             ctx,
                             instrument_id,
+                            PolymarketWsError::InvalidSnapshot(
+                                "Book snapshot could not be applied".to_string(),
+                            ),
                             "after snapshot application failure",
                         );
                     }
@@ -616,13 +680,20 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 }
 
                 if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
-                    let price_increment = {
-                        let instruments = ctx.instruments.load();
-                        let Some(instrument) = instruments.get(&instrument_id) else {
-                            log::error!("No instrument for {instrument_id}");
-                            continue;
-                        };
-                        instrument.price_increment()
+                    let integrity = ctx.subscriptions.book_integrity.lock();
+                    if integrity.get(&instrument_id).is_some_and(|state| {
+                        state.quote_tick_mismatch(
+                            ts_event,
+                            change.best_bid.as_deref(),
+                            change.best_ask.as_deref(),
+                        )
+                    }) {
+                        continue;
+                    }
+
+                    let Some(grid) = quote_grid(ctx, instrument_id) else {
+                        log::error!("No instrument for {instrument_id}");
+                        continue;
                     };
 
                     // Clone and drop guard before emit to avoid DashMap deadlock
@@ -635,9 +706,9 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     match parse_quote_from_price_change(
                         change,
                         instrument_id,
-                        meta.price_precision,
-                        meta.size_precision,
-                        price_increment,
+                        grid.price_precision,
+                        grid.size_precision,
+                        grid.price_increment,
                         ctx.drop_quotes_missing_side,
                         last_quote.as_ref(),
                         ts_event,
@@ -803,15 +874,14 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
             drop(update_state);
 
-            // Book epoch transition; see module docs.
-            let instrument_id = meta.instrument_id;
-            ctx.subscriptions
-                .book_integrity
-                .lock()
-                .remove(&instrument_id);
-            ctx.subscriptions.order_books.remove(&instrument_id);
-
-            request_book_recovery(ctx, instrument_id, "after tick size change");
+            ctx.subscriptions.reset_tick_book(
+                meta.instrument_id,
+                token_id.as_str(),
+                BookIntegrity::expect_tick(tick_size, ts_event),
+                ctx.book_snapshot_timeout,
+                &ctx.tasks,
+                ctx.subscriptions.book_integrity.lock(),
+            );
         }
 
         MarketWsMessage::NewMarket(nm) => {
@@ -842,6 +912,13 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 return;
             }
 
+            let recovery = super::tick_recovery::TickRecovery {
+                clob: ctx.clob_client.clone(),
+                ctx: ctx.resolve_context(),
+                state: ctx.instrument_update_state.clone(),
+                tasks: ctx.tasks.clone(),
+                book_timeout: ctx.book_snapshot_timeout,
+            };
             let gamma_client = ctx.gamma_client.clone();
             let filters = ctx.filters.clone();
             let token_meta = ctx.subscriptions.token_meta.clone();
@@ -876,8 +953,10 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                     }
                 };
 
+                let snapshot = Arc::clone(&instruments.load());
+
                 let result = if let Some(condition_id) = fetch_condition_id {
-                    let mut attempt = 0usize;
+                    let mut attempt = 0_usize;
 
                     loop {
                         let params = GetGammaMarketsParams {
@@ -948,42 +1027,63 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
 
                 match result {
                     Ok(new_instruments) => {
+                        let checks = recovery.observe_batch(&snapshot, &new_instruments);
                         for inst in new_instruments {
                             if cancellation.is_cancelled() {
                                 log::debug!("New market processing cancelled during shutdown");
                                 return;
                             }
 
-                            if !filters.iter().all(|f| f.accept(&inst)) {
-                                log::debug!("New market instrument {} filtered out", inst.id());
-                                continue;
-                            }
+                            let instrument_id = inst.id();
+                            let fetched_closed = market_closed(&inst) == Some(true);
 
-                            if crate::data::runtime::is_instrument_expired_and_not_reported_open(
+                            let Ok(SelectedInstrument {
+                                update_state,
+                                instrument,
+                                replace,
+                            }) = select_current_instrument(
+                                &instrument_update_state,
+                                &instruments,
+                                &snapshot,
                                 &inst,
+                                |instrument| filters.iter().all(|f| f.accept(instrument)),
+                                &cancellation,
+                            )
+                            else {
+                                log::debug!("New market instrument {instrument_id} not admitted");
+                                continue;
+                            };
+
+                            if is_instrument_expired_and_not_reported_open(
+                                &instrument,
                                 clock.get_time_ns(),
                             ) {
                                 log::debug!(
                                     "Skipping expired new market instrument {} during cache update",
-                                    inst.id()
+                                    instrument.id()
                                 );
                                 continue;
                             }
 
-                            let instrument_id = inst.id();
                             apply_live_instrument(
                                 &closed_condition_ids,
-                                &instrument_update_state,
+                                &update_state,
                                 &instruments,
                                 &token_meta,
-                                &inst,
+                                replace,
+                                &instrument,
                                 |instrument| {
-                                    if let Err(e) =
-                                        data_sender.send(DataEvent::Data(instrument.clone().into()))
+                                    if let Some(instrument) = instrument
+                                        && let Err(e) = data_sender
+                                            .send(DataEvent::Data(instrument.clone().into()))
                                     {
                                         log::error!(
                                             "Failed to emit new market instrument {instrument_id}: {e}"
                                         );
+                                    }
+
+                                    if fetched_closed {
+                                        return;
                                     }
 
                                     // Emit instrument status based on WS active flag
@@ -1015,6 +1115,8 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                                 },
                             );
                         }
+
+                        recovery.schedule(checks);
                     }
                     Err(e) => {
                         log::warn!("Failed to fetch instruments for new market slug '{slug}': {e}");
@@ -1053,19 +1155,16 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
                 }
             };
 
+            let _publication = ctx.subscriptions.book_integrity.lock();
             let last_quote = ctx
                 .subscriptions
                 .last_quotes
                 .get(&instrument_id)
                 .map(|quote| *quote);
 
-            let price_increment = {
-                let instruments = ctx.instruments.load();
-                let Some(instrument) = instruments.get(&instrument_id) else {
-                    log::error!("No instrument for {instrument_id}");
-                    return;
-                };
-                instrument.price_increment()
+            let Some(grid) = quote_grid(ctx, instrument_id) else {
+                log::error!("No instrument for {instrument_id}");
+                return;
             };
 
             let last_tops = last_quote.map_or((None, None), |quote| {
@@ -1090,9 +1189,9 @@ fn handle_market_message(message: MarketWsMessage, ctx: &WsMessageContext) {
             match parse_quote_from_best_bid_ask(
                 &bba,
                 instrument_id,
-                meta.price_precision,
-                meta.size_precision,
-                price_increment,
+                grid.price_precision,
+                grid.size_precision,
+                grid.price_increment,
                 ctx.drop_quotes_missing_side,
                 bid_top,
                 ask_top,
@@ -1410,6 +1509,12 @@ fn handle_book_changes(
             Instant::now(),
         );
 
+    if outcome != BookSequenceOutcome::Accept
+        && let Some(change) = changes.last()
+    {
+        state.withhold(&change.hash);
+    }
+
     match outcome {
         BookSequenceOutcome::Suppress => return,
         BookSequenceOutcome::Recover => {
@@ -1424,15 +1529,13 @@ fn handle_book_changes(
 
     match result {
         Ok(Some(deltas)) => {
-            drop(integrity);
-
-            if let Err(e) = ctx.data_sender.send(DataEvent::Data(deltas.into())) {
-                log::error!("Failed to emit book deltas: {e}");
-            }
+            state.record_publication(ts_event);
+            publish_book_deltas(&ctx.data_sender, deltas, Some(state));
         }
         Ok(None) => {}
         Err(e) => {
             log::warn!("Failed to apply book changes for {instrument_id}: {e}");
+            state.rearm_tick_check();
             ctx.subscriptions.order_books.remove(&instrument_id);
             let outcome = ctx.subscriptions.book_sync.request_recovery_if_subscribed(
                 &ctx.subscriptions.active_delta_subs,
@@ -1445,6 +1548,22 @@ fn handle_book_changes(
                 start_book_recovery(ctx, instrument_id);
             }
         }
+    }
+}
+
+fn publish_book_deltas(
+    data_sender: &EventSender<DataEvent>,
+    deltas: OrderBookDeltas,
+    state: Option<&mut BookIntegrity>,
+) {
+    let ts_event = deltas.ts_event;
+    match data_sender.send(DataEvent::Data(deltas.into())) {
+        Ok(()) => {
+            if let Some(state) = state {
+                state.release_tick_check(ts_event);
+            }
+        }
+        Err(e) => log::error!("Failed to emit book deltas: {e}"),
     }
 }
 
@@ -1464,14 +1583,21 @@ fn apply_book_changes(
 
     let mut parsed = Vec::with_capacity(changes.len());
 
-    for result in parse_book_deltas(
+    let results = parse_book_deltas(
         changes,
         instrument_id,
         meta.price_precision,
         meta.size_precision,
         ts_event,
         ts_init,
-    ) {
+    );
+    let prices = results
+        .iter()
+        .zip(changes)
+        .filter_map(|(result, change)| result.is_ok().then_some(change.price.as_str()));
+    let off_grid = state.reseed_tick_mismatch(ts_event, prices);
+
+    for result in results {
         match result {
             Ok(delta) => parsed.push(delta),
             Err(e) if state.snapshot_verified() => return Err(e),
@@ -1479,7 +1605,7 @@ fn apply_book_changes(
         }
     }
 
-    if parsed.is_empty() {
+    if parsed.is_empty() || off_grid {
         return Ok(None);
     }
 
@@ -1500,6 +1626,25 @@ fn apply_book_changes(
 }
 
 // Effective-delta paths compare against the local book only when that mode is enabled
+struct QuoteGrid {
+    price_precision: u8,
+    size_precision: u8,
+    price_increment: Price,
+}
+
+// Callers hold the book integrity lock, which a confirmed tick holds while it updates the cache
+// and publishes the instrument. Reading every grid field from one definition keeps the quote
+// bounds, precision and the published instrument in step.
+fn quote_grid(ctx: &WsMessageContext, instrument_id: InstrumentId) -> Option<QuoteGrid> {
+    let instruments = ctx.instruments.load();
+    let instrument = instruments.get(&instrument_id)?;
+    Some(QuoteGrid {
+        price_precision: instrument.price_precision(),
+        size_precision: instrument.size_precision(),
+        price_increment: instrument.price_increment(),
+    })
+}
+
 fn comparison_book(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
@@ -1613,6 +1758,7 @@ fn is_crossed(book: &OrderBook) -> bool {
 mod tests {
     use std::{
         collections::{BTreeMap, VecDeque},
+        hint::black_box,
         iter::from_fn,
         net::SocketAddr,
         num::NonZeroUsize,
@@ -1637,6 +1783,7 @@ mod tests {
         response::{IntoResponse, Json, Response},
         routing::get,
     };
+    use criterion::{BatchSize, Criterion, Throughput};
     use futures_util::StreamExt;
     use indexmap::IndexMap;
     use jiff::{SignedDuration, Timestamp, tz::Offset};
@@ -1654,7 +1801,7 @@ mod tests {
         },
         testing::wait_until_async,
     };
-    use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
+    use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
     use nautilus_live::book::{conformance::BookStreamChecker, recovery::BookRecoveryOutcome};
     use nautilus_model::{
         data::{BookOrder, CustomData as ModelCustomData, DataType, OrderBookDelta},
@@ -1671,14 +1818,15 @@ mod tests {
         types::{Currency, Price, Quantity},
     };
     use nautilus_network::{retry::RetryConfig, websocket::TransportBackend};
+    use nautilus_testkit::events::collect_data_events_until_response;
     use rstest::rstest;
-    use serde_json::{Value, from_str, to_string};
+    use serde_json::{Value, from_str, from_value, to_string, to_value};
     use tokio::spawn as spawn_async; // tokio-import-ok
     use ustr::Ustr;
 
     use super::{
         super::{
-            PolymarketDataClient,
+            PolymarketDataClient, SubscriptionKind,
             instruments::{apply_live_instrument, cache_instrument_unchecked},
         },
         *,
@@ -1689,8 +1837,11 @@ mod tests {
             enums::PolymarketOrderSide,
         },
         config::PolymarketDataClientConfig,
-        filters::{market_closed, set_market_closed},
-        http::{clob::PolymarketClobPublicClient, data_api::PolymarketDataApiHttpClient},
+        filters::{PredicateFilter, market_closed, set_market_closed},
+        http::{
+            clob::PolymarketClobPublicClient, data_api::PolymarketDataApiHttpClient,
+            gamma::parse_markets_with_transient,
+        },
         resolve::{
             PolymarketResolveRequestSummaryData, RESOLVE_REQUEST_TYPE_NAME, ResolveBatchErrorMode,
             apply_condition_resolution, fetch_and_apply_resolutions_by_condition_ids,
@@ -1699,12 +1850,13 @@ mod tests {
             upsert_resolve_watch_entry_from_instrument,
         },
         websocket::{
+            handler::{CycleMarketOutcome, HandlerCommand},
             messages::{
                 PolymarketBestBidAsk, PolymarketBookLevel, PolymarketBookSnapshot,
                 PolymarketMarketResolved, PolymarketQuote, PolymarketQuotes,
                 PolymarketTickSizeChange, PolymarketTrade,
             },
-            pool::PolymarketMarketConnectionPool,
+            pool::{PolymarketMarketConnectionPool, PolymarketMarketPoolHandle},
         },
     };
 
@@ -1941,12 +2093,14 @@ mod tests {
         );
 
         let ctx = WsMessageContext {
-            subscriptions,
             clock: get_atomic_clock_realtime(),
             data_sender: data_tx.clone().into(),
             instruments,
-            instrument_update_state: Arc::new(Mutex::new(InstrumentUpdateState::default())),
+            instrument_update_state: subscriptions.instrument_update_state.clone(),
+            subscriptions,
             gamma_client,
+            clob_client: PolymarketClobPublicClient::new(Some(gamma_base_url.to_owned()), 2)
+                .unwrap(),
             filters: vec![],
             resolve_poll_watchlist: watchlist,
             resolve_watch_apply_mutex: owner_lock,
@@ -2107,6 +2261,7 @@ mod tests {
             data_sender: client.data_sender.clone(),
             instruments: client.instruments.clone(),
             instrument_update_state: client.instrument_update_state.clone(),
+            clob_client: client.clob_public_client.clone(),
             gamma_client: client.provider.http_client().clone(),
             filters: client.provider.filters(),
             resolve_poll_watchlist: client.resolve_poll_watchlist.clone(),
@@ -2598,6 +2753,109 @@ mod tests {
     }
 
     #[rstest]
+    #[case::open(false, false, false)]
+    #[case::terminal(true, false, false)]
+    #[case::filtered(false, true, false)]
+    #[case::fetched_closed(false, false, true)]
+    #[tokio::test]
+    async fn new_market_emits_status_after_definition_is_superseded(
+        #[case] terminal: bool,
+        #[case] reject_current: bool,
+        #[case] fetched_closed: bool,
+    ) {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let market = if fetched_closed {
+            let mut market = gamma_market_expired_fixture_value();
+            market["closed"] = true.into();
+            market
+        } else {
+            gamma_market_recheck_fixture_value()
+        };
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::gated(
+                serde_json::json!([market.clone()]),
+                release.clone(),
+            )],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (client, mut data_rx) = create_test_client(addr);
+        let mut ctx = make_client_ws_ctx(&client);
+        ctx.subscriptions.subscribe_new_markets = true;
+        let expiry = "2099-12-01T00:00:00Z".parse().unwrap();
+
+        if reject_current {
+            ctx.filters.push(Arc::new(PredicateFilter::new(
+                "reject-corrected-expiry",
+                move |instrument| instrument.expiration_ns() != Some(expiry),
+            )));
+        }
+
+        handle_market_message(
+            make_new_market_with_condition("superseded-definition", TEST_CONDITION_ID, true),
+            &ctx,
+        );
+        wait_until_async(
+            || async { !state.queries.lock().is_empty() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let mut newer = market;
+        newer["closed"] = false.into();
+        newer["endDate"] = serde_json::json!("2099-12-01T00:00:00Z");
+        let current =
+            parse_markets_with_transient(&[from_value(newer).unwrap()], UnixNanos::from(25)).0;
+
+        for instrument in &current {
+            cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, instrument);
+        }
+
+        if terminal {
+            ctx.subscriptions
+                .closed_condition_ids
+                .lock()
+                .insert(TEST_CONDITION_ID.into());
+        }
+
+        release.add_permits(1);
+        wait_until_async(
+            || async { ctx.new_market_inflight_keys.is_empty() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let mut delivered = AHashSet::new();
+
+        while let Ok(event) = data_rx.try_recv() {
+            let DataEvent::Data(NautilusData::InstrumentStatus(status)) = event else {
+                panic!("expected only instrument status, was {event:?}");
+            };
+
+            assert_eq!(status.action, MarketStatusAction::Trading);
+            assert!(delivered.insert(status.instrument_id));
+        }
+
+        let expected = if terminal || reject_current || fetched_closed {
+            AHashSet::new()
+        } else {
+            current.iter().map(Instrument::id).collect()
+        };
+
+        assert_eq!(delivered, expected);
+
+        for instrument in &current {
+            assert_eq!(
+                ctx.instruments.load()[&instrument.id()].expiration_ns(),
+                instrument.expiration_ns()
+            );
+        }
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn new_market_past_end_honors_gamma_closure(#[values(false, true)] closed: bool) {
         let mut market = gamma_market_expired_fixture_value();
@@ -2742,7 +3000,7 @@ mod tests {
 
         assert_eq!(client.instruments.load().len(), expected);
         assert_eq!(client.subscriptions.token_meta.len(), expected);
-        assert_eq!(publish_count, usize::from(!multiple && !closed));
+        assert_eq!(publish_count, expected);
 
         for instrument in response_instruments {
             assert_eq!(crate::filters::market_closed(instrument), Some(closed));
@@ -2927,6 +3185,12 @@ mod tests {
             expected.retain(|instrument| instrument.id() == instrument_id);
         }
 
+        for instrument in &mut expected {
+            if !retired && let InstrumentAny::BinaryOption(binary) = instrument {
+                set_market_closed(binary, true);
+            }
+        }
+
         assert_eq!(
             serde_json::to_value(response).unwrap(),
             serde_json::to_value(expected).unwrap()
@@ -2939,6 +3203,1146 @@ mod tests {
         );
         assert!(client.instruments.load().is_empty());
         assert!(client.subscriptions.token_meta.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn instrument_request_returns_definition_updated_during_fetch() {
+        let market = gamma_market_recheck_fixture_value();
+        let instrument_id = fixture_yes_instrument_id();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let state = ScriptedAutoLoadServerState::new(
+            vec![ScriptedAutoLoadReply::gated(
+                serde_json::json!([market.clone()]),
+                release.clone(),
+            )],
+            vec![],
+        );
+
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
+        let (client, mut data_rx) = create_test_client(addr);
+        let (initial, _) = parse_markets_with_transient(
+            &[from_value(market.clone()).unwrap()],
+            UnixNanos::default(),
+        );
+        let existing = initial
+            .iter()
+            .find(|instrument| instrument.id() == instrument_id)
+            .unwrap();
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            existing,
+        );
+
+        let request_id = UUID4::new();
+        client
+            .request_instrument(RequestInstrument::new(
+                instrument_id,
+                None,
+                None,
+                Some(client.client_id),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        wait_until_async(
+            || async { !state.queries.lock().is_empty() },
+            StdDuration::from_secs(3),
+        )
+        .await;
+
+        let mut refreshed_market = market;
+        refreshed_market["endDate"] = serde_json::json!("2099-12-01T00:00:00Z");
+        let (refreshed, _) = parse_markets_with_transient(
+            &[from_value(refreshed_market).unwrap()],
+            UnixNanos::from(25),
+        );
+        let refreshed = refreshed
+            .iter()
+            .find(|instrument| instrument.id() == instrument_id)
+            .unwrap();
+        cache_instrument_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            refreshed,
+        );
+        release.add_permits(1);
+
+        let events =
+            collect_data_events_until_response(&mut data_rx, request_id, StdDuration::from_secs(3))
+                .await;
+
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("Expected instrument response");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(
+            to_value(&response.data).unwrap(),
+            to_value(refreshed).unwrap()
+        );
+        let cached = client.instruments.get_cloned(&instrument_id).unwrap();
+        assert_eq!(cached.expiration_ns(), refreshed.expiration_ns());
+    }
+
+    const RECOVERY_BOOK_TIMESTAMP: &str = "1800000001000";
+
+    async fn gamma_recovery_client(
+        ticks: &[f64],
+        clob: Router,
+    ) -> (
+        PolymarketDataClient,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
+        let markets = ticks.iter().map(|tick| {
+            let mut market = gamma_market_recheck_fixture_value();
+            market["orderPriceMinTickSize"] = serde_json::json!(tick);
+            market
+        });
+
+        gamma_recovery_market_client(markets, clob).await
+    }
+
+    async fn gamma_recovery_market_client(
+        markets: impl IntoIterator<Item = Value>,
+        clob: Router,
+    ) -> (
+        PolymarketDataClient,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
+        let replies = markets
+            .into_iter()
+            .map(|market| ScriptedAutoLoadReply::ok(serde_json::json!([market])))
+            .collect();
+        let addr =
+            start_scripted_auto_load_test_server(ScriptedAutoLoadServerState::new(replies, vec![]))
+                .await;
+        let (mut client, rx) = create_test_client(addr);
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from(1_800_000_000_000_000_000),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        client.clob_public_client =
+            PolymarketClobPublicClient::new(Some(format!("http://{addr}")), 2).unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, clob).await.unwrap() });
+        (client, rx)
+    }
+
+    async fn request_fixture_tick(
+        client: &PolymarketDataClient,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) -> Price {
+        let id = fixture_yes_instrument_id();
+        let request_id = request_fixture_instrument(client, id);
+        let events =
+            collect_data_events_until_response(rx, request_id, StdDuration::from_secs(3)).await;
+
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response");
+        };
+
+        let tick = response.data.price_increment();
+        assert_eq!(client.instruments.load()[&id].price_increment(), tick);
+        tick
+    }
+
+    fn request_fixture_instrument(client: &PolymarketDataClient, id: InstrumentId) -> UUID4 {
+        let request_id = UUID4::new();
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                None,
+                None,
+                Some(client.client_id),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        request_id
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_missing_tick_preserves_pending_proposal_and_current_metadata() {
+        let router = Router::new().route(
+            "/book",
+            get(|| async {
+                Json(serde_json::json!({"tick_size": "0.01", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
+            }),
+        );
+        let dates = ["2099-01-01T00:00:00Z", "2099-02-01T00:00:00Z"];
+
+        let markets = [
+            (Some(0.001), dates[0]),
+            (Some(0.01), dates[0]),
+            (None, dates[0]),
+            (Some(0.01), dates[1]),
+        ]
+        .map(|(tick, expiry)| {
+            let mut market = gamma_market_recheck_fixture_value();
+            market["orderPriceMinTickSize"] = serde_json::json!(tick);
+            market["endDate"] = serde_json::json!(expiry);
+            market
+        });
+
+        let (client, mut rx) = gamma_recovery_market_client(markets, router).await;
+        let id = fixture_yes_instrument_id();
+        let fine = Price::from("0.001");
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, fine);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, fine);
+
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, fine);
+
+        let request_id = request_fixture_instrument(&client, id);
+        let events =
+            collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                .await;
+
+        let [
+            DataEvent::Data(NautilusData::Instrument(refreshed)),
+            DataEvent::Data(NautilusData::Instrument(recovered)),
+            DataEvent::Response(DataResponse::Instrument(response)),
+        ] = events.as_slice()
+        else {
+            panic!("expected metadata, recovered tick, and response");
+        };
+
+        let expiry = UnixNanos::from(4_073_587_200_000_000_000);
+        assert_eq!(refreshed.expiration_ns(), Some(expiry));
+        assert_eq!(refreshed.price_increment(), fine);
+        assert_eq!(recovered.expiration_ns(), Some(expiry));
+        assert_eq!(recovered.price_increment(), Price::from("0.01"));
+        assert_eq!(recovered.ts_init(), client.clock.get_time_ns());
+        assert!(response.data.same_definition(recovered));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_bulk_records_agreement_before_waiting_for_other_tokens() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release_yes = Arc::new(tokio::sync::Notify::new());
+        let release_no = Arc::new(tokio::sync::Notify::new());
+
+        let router = {
+            let release_yes = release_yes.clone();
+            let release_no = release_no.clone();
+            Router::new().route(
+                "/book",
+                get(move |RawQuery(query): RawQuery| {
+                    let token = query_param(query, "token_id").unwrap();
+                    let yes = token == TEST_TOKEN_ID_YES;
+                    let release = if yes {
+                        release_yes.clone()
+                    } else {
+                        release_no.clone()
+                    };
+
+                    started_tx.send(token).unwrap();
+
+                    async move {
+                        release.notified().await;
+
+                        let tick = if yes { "0.001" } else { "0.01" };
+                        Json(serde_json::json!({"tick_size": tick, "timestamp": RECOVERY_BOOK_TIMESTAMP}))
+                    }
+                }),
+            )
+        };
+
+        let (client, mut rx) =
+            gamma_recovery_client(&[0.01, 0.001, 0.01, 0.001, 0.01, 0.001], router).await;
+        let yes = fixture_yes_instrument_id();
+        let no = fixture_no_instrument_id();
+        for id in [yes, no, no, yes] {
+            let request_id = request_fixture_instrument(&client, id);
+            collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                .await;
+        }
+
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+        let no_request = request_fixture_instrument(&client, no);
+        let started = tokio::time::timeout(StdDuration::from_secs(3), started_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(started.as_deref(), Some(TEST_TOKEN_ID_NO));
+
+        let bulk = UUID4::new();
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(client.client_id),
+                None,
+                bulk,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        let events =
+            collect_data_events_until_response(&mut rx, bulk, StdDuration::from_secs(3)).await;
+
+        let Some(DataEvent::Response(DataResponse::Instruments(response))) = events.last() else {
+            panic!("expected bulk response before CLOB reply");
+        };
+
+        assert_eq!(response.data.len(), 2);
+        let started = tokio::time::timeout(StdDuration::from_secs(3), started_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(started.as_deref(), Some(TEST_TOKEN_ID_YES));
+
+        release_no.notify_one();
+        let events =
+            collect_data_events_until_response(&mut rx, no_request, StdDuration::from_secs(3))
+                .await;
+
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response");
+        };
+
+        assert_eq!(response.data.price_increment(), Price::from("0.001"));
+        assert_eq!(
+            client.instruments.load()[&no].price_increment(),
+            Price::from("0.001")
+        );
+        assert_eq!(
+            client.instruments.load()[&yes].price_increment(),
+            Price::from("0.01")
+        );
+        release_yes.notify_one();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_retires_pending_disagreement() {
+        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001], Router::new()).await;
+        let id = fixture_yes_instrument_id();
+        let token = Ustr::from(TEST_TOKEN_ID_YES);
+        let coarse = Price::from("0.01");
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert!(
+            client
+                .instrument_update_state
+                .lock()
+                .disagreements
+                .contains_key(&token)
+        );
+
+        client.subscriptions.retire_instrument(id).await;
+
+        assert!(
+            !client
+                .instrument_update_state
+                .lock()
+                .disagreements
+                .contains_key(&token)
+        );
+        assert!(client.instruments.get_cloned(&id).is_none());
+    }
+
+    #[rstest]
+    #[case::before_subscription(serde_json::json!("0.001"), true)]
+    #[case::missed_after_previous_ws(serde_json::json!("0.01"), false)]
+    #[case::malformed_clob_response(Value::Null, false)]
+    #[tokio::test]
+    async fn gamma_recovery_checks_persistent_disagreement(
+        #[case] first_clob_tick: Value,
+        #[case] confirmed: bool,
+    ) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+
+        let router = Router::new().route(
+            "/book",
+            get(move |RawQuery(query): RawQuery| {
+                assert_eq!(
+                    query_param(query, "token_id").as_deref(),
+                    Some(TEST_TOKEN_ID_YES)
+                );
+                let tick = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_clob_tick.clone()
+                } else {
+                    serde_json::json!("0.001")
+                };
+
+                async move { Json(serde_json::json!({"tick_size": tick, "timestamp": RECOVERY_BOOK_TIMESTAMP})) }
+            }),
+        );
+        let (client, mut rx) =
+            gamma_recovery_client(&[0.01, 0.001, 0.001, 0.001, 0.001, 0.001], router).await;
+        let clock = client.clock;
+        let coarse = Price::from("0.01");
+        let fine = Price::from("0.001");
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+
+        if !confirmed {
+            let mut ctx = make_client_ws_ctx(&client);
+            ctx.compute_effective_deltas = true;
+            handle_market_message(
+                make_tick_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "0.001", "0.01"),
+                &ctx,
+            );
+            ctx.subscriptions
+                .active_delta_subs
+                .insert(fixture_yes_instrument_id());
+            handle_market_message(
+                make_snapshot(
+                    TEST_CONDITION_ID,
+                    TEST_TOKEN_ID_YES,
+                    &[("0.50", "10"), ("0.54", "5"), ("0.56", "8"), ("0.59", "12")],
+                ),
+                &ctx,
+            );
+            assert!(
+                ctx.subscriptions
+                    .order_books
+                    .contains_key(&fixture_yes_instrument_id())
+            );
+        }
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        clock.increment_time(DurationNanos::from_secs(599)).unwrap();
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        clock.increment_time(DurationNanos::from_secs(2)).unwrap();
+        let expected = if confirmed { fine } else { coarse };
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, expected);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        clock.increment_time(DurationNanos::from_secs(599)).unwrap();
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, expected);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        clock.increment_time(DurationNanos::from_secs(2)).unwrap();
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, fine);
+        assert_eq!(hits.load(Ordering::SeqCst), if confirmed { 1 } else { 2 });
+
+        if !confirmed {
+            assert!(
+                !client
+                    .subscriptions
+                    .order_books
+                    .contains_key(&fixture_yes_instrument_id())
+            );
+            assert!(
+                client
+                    .subscriptions
+                    .book_sync
+                    .book_gated(fixture_yes_instrument_id())
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::active_book(true)]
+    #[case::late_book(false)]
+    #[tokio::test]
+    async fn gamma_recovery_preserves_grid_across_buffered_ticks_and_reconnect(
+        #[case] active_book: bool,
+    ) {
+        let router = Router::new().route(
+            "/book",
+            get(|| async {
+                Json(
+                    serde_json::json!({"tick_size": "0.001", "timestamp": RECOVERY_BOOK_TIMESTAMP}),
+                )
+            }),
+        );
+        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
+        let clock = client.clock;
+        let id = fixture_yes_instrument_id();
+        let mut ctx = make_client_ws_ctx(&client);
+        ctx.compute_effective_deltas = true;
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+
+        let snapshot_at = |timestamp: UnixNanos| {
+            let MarketWsMessage::Book(mut snapshot) = make_snapshot(
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                &[("0.50", "10"), ("0.54", "5"), ("0.56", "8"), ("0.59", "12")],
+            ) else {
+                panic!("expected snapshot");
+            };
+            snapshot.timestamp = (timestamp.as_u64() / 1_000_000).to_string();
+            MarketWsMessage::Book(snapshot)
+        };
+        let buffered = snapshot_at(clock.get_time_ns());
+        ctx.subscriptions.active_quote_subs.insert(id);
+        if active_book {
+            ctx.subscriptions.active_delta_subs.insert(id);
+            handle_market_message(snapshot_at(clock.get_time_ns()), &ctx);
+            assert!(ctx.subscriptions.order_books.contains_key(&id));
+        }
+
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+
+        // Own the recovery episode so the test controls when the replacement snapshot arrives
+        let claim_recovery = || {
+            ctx.subscriptions
+                .book_sync
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, id)
+                .expect("pre-claim recovery");
+        };
+
+        if active_book {
+            claim_recovery();
+        }
+
+        clock.increment_time(DurationNanos::from_secs(601)).unwrap();
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+
+        if active_book {
+            assert!(ctx.subscriptions.book_sync.book_gated(id));
+        } else {
+            assert!(ctx.subscriptions.add_delta_subscription_intent(id, false));
+            assert_eq!(
+                ctx.subscriptions
+                    .unsubscribe(id, SubscriptionKind::Deltas)
+                    .as_deref(),
+                Some(TEST_TOKEN_ID_YES),
+            );
+            assert!(ctx.subscriptions.add_delta_subscription_intent(id, false));
+            claim_recovery();
+        }
+
+        handle_market_message(
+            make_tick_change_at(
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                "0.001",
+                "0.01",
+                "1800000000500",
+            ),
+            &ctx,
+        );
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from("0.001")
+        );
+
+        handle_ws_message(PolymarketWsMessage::Reconnected { shard_id: None }, &ctx);
+        handle_market_message(buffered, &ctx);
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+
+        let venue_snapshot_time = parse_timestamp_ms("1800000001500").unwrap();
+
+        let MarketWsMessage::Book(mut old_grid) = snapshot_at(venue_snapshot_time) else {
+            panic!("expected snapshot");
+        };
+
+        old_grid.tick_size = Some("0.01".to_owned());
+        handle_market_message(MarketWsMessage::Book(old_grid), &ctx);
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+
+        assert!(venue_snapshot_time < clock.get_time_ns());
+        handle_market_message(snapshot_at(venue_snapshot_time), &ctx);
+        assert!(ctx.subscriptions.order_books.contains_key(&id));
+        assert!(!ctx.subscriptions.book_sync.book_gated(id));
+
+        handle_market_message(
+            make_tick_change_at(
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                "0.001",
+                "0.01",
+                "1800000002000",
+            ),
+            &ctx,
+        );
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from("0.01")
+        );
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+    }
+
+    #[rstest]
+    #[case::snapshot(true, None, false)]
+    #[case::delta(false, None, false)]
+    #[case::reconnect_off_grid(true, Some(RECOVERY_BOOK_TIMESTAMP), false)]
+    #[case::reconnect_on_grid(false, Some(RECOVERY_BOOK_TIMESTAMP), false)]
+    #[case::reconnect_newer_replay(true, Some("1800000001002"), false)]
+    #[case::reconnect_after_newer_delta(true, Some("1800000001002"), true)]
+    #[tokio::test]
+    async fn gamma_recovery_rejects_off_grid_frame_at_reseed_timestamp(
+        #[case] snapshot: bool,
+        #[case] reconnect_replay: Option<&str>,
+        #[case] newer_delta: bool,
+    ) {
+        let router = Router::new().route(
+            "/book",
+            get(|| async {
+                Json(serde_json::json!({"tick_size": "0.01", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
+            }),
+        );
+
+        let (client, mut rx) = gamma_recovery_client(&[0.001, 0.01, 0.01], router).await;
+        let id = fixture_yes_instrument_id();
+        let mut ctx = make_client_ws_ctx(&client);
+        ctx.compute_effective_deltas = true;
+        ctx.book_snapshot_timeout = Duration::ZERO;
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        ctx.subscriptions.active_delta_subs.insert(id);
+
+        let snapshot_at = |bid, timestamp: &str| {
+            let MarketWsMessage::Book(mut book) = make_snapshot(
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                &[(bid, "10"), ("0.56", "8")],
+            ) else {
+                panic!("expected snapshot");
+            };
+
+            book.timestamp = timestamp.to_string();
+            MarketWsMessage::Book(book)
+        };
+
+        let change_at = |price, timestamp: &str| {
+            let MarketWsMessage::PriceChange(mut change) =
+                make_price_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, price, "12")
+            else {
+                panic!("expected price change");
+            };
+
+            change.timestamp = timestamp.to_string();
+            let level = &mut change.price_changes[0];
+            if price == "0.995" {
+                level.side = PolymarketOrderSide::Sell;
+                level.best_bid = Some("0.50".to_string());
+                level.best_ask = Some(price.to_string());
+            } else {
+                level.best_bid = Some(price.to_string());
+                level.best_ask = Some("0.56".to_string());
+            }
+
+            MarketWsMessage::PriceChange(change)
+        };
+
+        handle_market_message(snapshot_at("0.50", RECOVERY_BOOK_TIMESTAMP), &ctx);
+        let seeded = ctx.subscriptions.order_books.get(&id).unwrap().clone();
+        assert_eq!(seeded.best_bid_price(), Some(Price::from("0.50")));
+        assert!(!ctx.subscriptions.book_sync.book_gated(id));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DataEvent::Data(NautilusData::BookDeltas(_)))
+        ));
+
+        if let Some(replay_time) = reconnect_replay {
+            let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            ctx.subscriptions.ws_client =
+                PolymarketMarketPoolHandle::test_single_shard(ws_tx, &[TEST_TOKEN_ID_YES]);
+            handle_market_message(snapshot_at("0.50", "1800000001001"), &ctx);
+            assert!(rx.try_recv().is_err());
+
+            if newer_delta {
+                handle_market_message(change_at("0.51", "1800000001001"), &ctx);
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(DataEvent::Data(NautilusData::BookDeltas(_)))
+                ));
+            }
+
+            handle_ws_message(PolymarketWsMessage::Reconnected { shard_id: None }, &ctx);
+            assert!(!ctx.subscriptions.order_books.contains_key(&id));
+
+            let replay_bid = if snapshot { "0.505" } else { "0.50" };
+            handle_market_message(snapshot_at(replay_bid, replay_time), &ctx);
+            assert!(rx.try_recv().is_err());
+            assert!(!ctx.subscriptions.order_books.contains_key(&id));
+            assert!(ctx.subscriptions.book_sync.book_gated(id));
+            let command = tokio::time::timeout(StdDuration::from_secs(3), ws_rx.recv())
+                .await
+                .expect("stale replay must request recovery without a snapshot timeout")
+                .unwrap();
+
+            let HandlerCommand::CycleMarketSubscription {
+                asset_ids,
+                gate,
+                responder,
+                ..
+            } = command
+            else {
+                panic!("expected a replacement subscription");
+            };
+
+            assert_eq!(asset_ids, vec![TEST_TOKEN_ID_YES.to_string()]);
+            gate.open();
+            responder.send(CycleMarketOutcome::Completed).unwrap();
+            handle_market_message(snapshot_at("0.50", "1800000001003"), &ctx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DataEvent::Data(NautilusData::BookDeltas(_)))
+            ));
+            assert!(!ctx.subscriptions.book_sync.book_gated(id));
+            return;
+        }
+
+        ctx.subscriptions.active_quote_subs.insert(id);
+
+        let stale = if snapshot {
+            snapshot_at("0.505", RECOVERY_BOOK_TIMESTAMP)
+        } else {
+            change_at("0.995", RECOVERY_BOOK_TIMESTAMP)
+        };
+
+        handle_market_message(stale, &ctx);
+        assert_eq!(
+            ctx.subscriptions
+                .order_books
+                .get(&id)
+                .unwrap()
+                .best_bid_price(),
+            Some(Price::from("0.50"))
+        );
+        assert!(!ctx.subscriptions.book_sync.book_gated(id));
+        assert!(rx.try_recv().is_err());
+
+        for (price, timestamp) in [("0.51", RECOVERY_BOOK_TIMESTAMP), ("0.52", "1800000001001")] {
+            handle_market_message(change_at(price, timestamp), &ctx);
+            assert_eq!(
+                ctx.subscriptions
+                    .order_books
+                    .get(&id)
+                    .unwrap()
+                    .best_bid_price(),
+                Some(Price::from(price))
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DataEvent::Data(NautilusData::BookDeltas(_)))
+            ));
+
+            let DataEvent::Data(NautilusData::Quote(quote)) = rx.try_recv().unwrap() else {
+                panic!("expected quote on the recovered grid");
+            };
+
+            assert_eq!(quote.instrument_id, id);
+            assert_eq!(quote.bid_price, Price::from(price));
+            assert_eq!(quote.ask_price, Price::from("0.56"));
+            assert_eq!(quote.bid_size, Quantity::from("12"));
+            assert_eq!(quote.ask_size, Quantity::zero(6));
+            assert_eq!(quote.ts_event, parse_timestamp_ms(timestamp).unwrap());
+            assert_eq!(quote.ts_init, client.clock.get_time_ns());
+        }
+    }
+
+    #[rstest]
+    #[case::websocket_duplicate(true)]
+    #[case::gamma_agreement(false)]
+    #[tokio::test]
+    async fn gamma_recovery_discards_invalidated_lookup(#[case] websocket: bool) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let router = {
+            let started = started.clone();
+            let release = release.clone();
+            let hits = hits.clone();
+            Router::new().route(
+                "/book",
+                get(move || {
+                    let release = release.clone();
+                    let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
+                    started.notify_one();
+                    async move {
+                        if first {
+                            release.notified().await;
+                        }
+
+                        Json(serde_json::json!({"tick_size": "0.001", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
+                    }
+                }),
+            )
+        };
+        let overlap_tick = if websocket { 0.001 } else { 0.01 };
+        let (client, mut rx) =
+            gamma_recovery_client(&[0.01, 0.001, 0.001, overlap_tick, 0.001, 0.001], router).await;
+        let clock = client.clock;
+        let coarse = Price::from("0.01");
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        clock.increment_time(DurationNanos::from_secs(601)).unwrap();
+        let request_id = UUID4::new();
+        client
+            .request_instrument(RequestInstrument::new(
+                fixture_yes_instrument_id(),
+                None,
+                None,
+                Some(client.client_id),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        tokio::select! {
+            () = started.notified() => {}
+            _ = collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3)) => panic!("overdue request returned without checking the CLOB"),
+        }
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        if websocket {
+            let ctx = make_client_ws_ctx(&client);
+            handle_market_message(
+                make_tick_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "0.01", "0.01"),
+                &ctx,
+            );
+        }
+
+        release.notify_one();
+        let events =
+            collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                .await;
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response")
+        };
+        assert_eq!(response.data.price_increment(), coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        clock.increment_time(DurationNanos::from_secs(601)).unwrap();
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_superseded_response_invalidates_lookup() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let started = started.clone();
+            let release = release.clone();
+            Router::new().route(
+                "/book",
+                get(move || {
+                    let release = release.clone();
+                    started.notify_one();
+                    async move {
+                        release.notified().await;
+                        Json(serde_json::json!({"tick_size": "0.001", "timestamp": RECOVERY_BOOK_TIMESTAMP}))
+                    }
+                }),
+            )
+        };
+        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
+        let coarse = Price::from("0.01");
+        let id = fixture_yes_instrument_id();
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+        let request_id = request_fixture_instrument(&client, id);
+        started.notified().await;
+
+        // A response fetched before another refresh changed the metadata reports the cached tick
+        let snapshot = client.instruments.load().as_ref().clone();
+        let gamma = gamma_market_recheck_fixture_value();
+        let mut refreshed = gamma.clone();
+        refreshed["question"] = serde_json::json!("Refreshed question");
+        let refreshed =
+            parse_markets_with_transient(&[from_value(refreshed).unwrap()], UnixNanos::default()).0;
+        super::super::instruments::cache_instruments_unchecked(
+            &client.instruments,
+            &client.subscriptions.token_meta,
+            &refreshed,
+        );
+        let overlapping =
+            parse_markets_with_transient(&[from_value(gamma).unwrap()], UnixNanos::default()).0;
+        let recovery = client.tick_recovery().unwrap();
+        assert!(recovery.observe_batch(&snapshot, &overlapping).is_empty());
+
+        release.notify_one();
+        let events =
+            collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                .await;
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response")
+        };
+        assert_eq!(response.data.price_increment(), coarse);
+        assert_eq!(client.instruments.load()[&id].price_increment(), coarse);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_recovery_keeps_fresh_metadata_after_confirmation_publishes_first() {
+        let router = Router::new().route(
+            "/book",
+            get(|| async {
+                Json(
+                    serde_json::json!({"tick_size": "0.001", "timestamp": RECOVERY_BOOK_TIMESTAMP}),
+                )
+            }),
+        );
+        let market = |tick: f64| {
+            let mut market = gamma_market_recheck_fixture_value();
+            market["orderPriceMinTickSize"] = serde_json::json!(tick);
+            market
+        };
+        let mut refreshed = market(0.001);
+        refreshed["question"] = serde_json::json!("Refreshed question");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = ScriptedAutoLoadServerState::new(
+            vec![
+                ScriptedAutoLoadReply::ok(serde_json::json!([market(0.01)])),
+                ScriptedAutoLoadReply::ok(serde_json::json!([market(0.001)])),
+                ScriptedAutoLoadReply::gated(serde_json::json!([refreshed]), gate.clone()),
+                ScriptedAutoLoadReply::ok(serde_json::json!([market(0.001)])),
+            ],
+            vec![],
+        );
+        let queries = state.queries.clone();
+        let addr = start_scripted_auto_load_test_server(state).await;
+        let (mut client, mut rx) = create_test_client(addr);
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from(1_800_000_000_000_000_000),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clob_addr = listener.local_addr().unwrap();
+        client.clob_public_client =
+            PolymarketClobPublicClient::new(Some(format!("http://{clob_addr}")), 2).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let id = fixture_yes_instrument_id();
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        client
+            .clock
+            .increment_time(DurationNanos::from_secs(601))
+            .unwrap();
+
+        // This fetch starts first but returns after the overdue check publishes
+        let fresh_request = request_fixture_instrument(&client, id);
+
+        while queries.lock().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.001")
+        );
+
+        gate.add_permits(1);
+        let events =
+            collect_data_events_until_response(&mut rx, fresh_request, StdDuration::from_secs(3))
+                .await;
+        let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last() else {
+            panic!("expected instrument response")
+        };
+        let cached = client.instruments.load()[&id].clone();
+        assert_eq!(response.data.price_increment(), Price::from("0.001"));
+        assert_eq!(cached.price_increment(), Price::from("0.001"));
+        assert!(
+            cached.info().unwrap()["gamma_market"]
+                .as_str()
+                .unwrap()
+                .contains("Refreshed question")
+        );
+    }
+
+    #[rstest]
+    #[case::filter_for_gamma_tick("0.001", false)]
+    #[case::filter_for_cached_tick("0.01", true)]
+    #[tokio::test]
+    async fn gamma_recovery_bulk_predicate_matches_returned_tick(
+        #[case] tick: &str,
+        #[case] yes: bool,
+    ) {
+        let (mut client, mut rx) = gamma_recovery_client(&[0.01, 0.001], Router::new()).await;
+        assert_eq!(
+            request_fixture_tick(&client, &mut rx).await,
+            Price::from("0.01")
+        );
+        client.add_instrument_filter(Arc::new(crate::filters::TagFilter::from_tag_id(84)));
+        let wanted = Price::from(tick);
+        client.add_instrument_filter(Arc::new(PredicateFilter::new(
+            "price increment",
+            move |inst| inst.price_increment() == wanted,
+        )));
+        let request_id = UUID4::new();
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(client.client_id),
+                None,
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        let events =
+            collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                .await;
+        let Some(DataEvent::Response(DataResponse::Instruments(response))) = events.last() else {
+            panic!("expected instruments response");
+        };
+        assert_eq!(response.data.len(), 1);
+        let returned = &response.data[0];
+        assert_eq!(
+            returned.id(),
+            if yes {
+                fixture_yes_instrument_id()
+            } else {
+                fixture_no_instrument_id()
+            }
+        );
+        assert_eq!(returned.price_increment(), wanted);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn gamma_refresh_retains_cached_tick_until_websocket_book_recovery() {
+        let mut market = gamma_market_recheck_fixture_value();
+        let replies = [0.01, 0.001].map(|tick| {
+            market["orderPriceMinTickSize"] = serde_json::json!(tick);
+            ScriptedAutoLoadReply::ok(serde_json::json!([market]))
+        });
+        let addr = start_scripted_auto_load_test_server(ScriptedAutoLoadServerState::new(
+            replies.into(),
+            vec![],
+        ))
+        .await;
+        let (client, mut rx) = create_test_client(addr);
+        let mut ctx = make_client_ws_ctx(&client);
+        ctx.compute_effective_deltas = true;
+        let id = fixture_yes_instrument_id();
+        assert!(!client.instruments.load().contains_key(&id));
+
+        for initial_load in [true, false] {
+            let request_id = UUID4::new();
+            client
+                .request_instrument(RequestInstrument::new(
+                    id,
+                    None,
+                    None,
+                    Some(client.client_id),
+                    request_id,
+                    UnixNanos::default(),
+                    None,
+                ))
+                .unwrap();
+            let events =
+                collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
+                    .await;
+            let Some(DataEvent::Response(DataResponse::Instrument(response))) = events.last()
+            else {
+                panic!("expected instrument response");
+            };
+            assert_eq!(response.data.price_increment(), Price::from("0.01"));
+            assert_eq!(
+                client.instruments.load()[&id].price_increment(),
+                Price::from("0.01")
+            );
+
+            if initial_load {
+                ctx.subscriptions.active_delta_subs.insert(id);
+                let snapshot = make_snapshot(
+                    TEST_CONDITION_ID,
+                    TEST_TOKEN_ID_YES,
+                    &[("0.50", "10"), ("0.54", "5"), ("0.56", "8"), ("0.59", "12")],
+                );
+                handle_market_message(snapshot, &ctx);
+
+                while rx.try_recv().is_ok() {}
+            }
+
+            assert!(ctx.subscriptions.order_books.contains_key(&id));
+            assert!(!ctx.subscriptions.book_sync.book_gated(id));
+        }
+
+        let timeout = StdDuration::from_secs(3);
+        assert_eq!(
+            ctx.subscriptions.book_sync.seed_pending_snapshots(
+                &ctx.subscriptions.active_delta_subs,
+                &[id],
+                timeout,
+                Instant::now(),
+            ),
+            1
+        );
+        handle_market_message(
+            make_tick_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "0.01", "0.001"),
+            &ctx,
+        );
+        let DataEvent::Data(NautilusData::Instrument(updated)) = rx.try_recv().unwrap() else {
+            panic!("expected instrument update");
+        };
+        assert_eq!(updated.id(), id);
+        assert_eq!(updated.price_increment(), Price::from("0.001"));
+        assert_eq!(
+            client.instruments.load()[&id].price_increment(),
+            updated.price_increment()
+        );
+        assert!(!ctx.subscriptions.order_books.contains_key(&id));
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+
+        for (tick, accepted) in [("0.01", false), ("0.001", true)] {
+            let MarketWsMessage::Book(mut snapshot) = make_snapshot(
+                TEST_CONDITION_ID,
+                TEST_TOKEN_ID_YES,
+                &[("0.50", "10"), ("0.54", "5"), ("0.56", "8"), ("0.59", "12")],
+            ) else {
+                panic!("expected snapshot");
+            };
+
+            snapshot.tick_size = Some(tick.to_owned());
+            handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+            assert_eq!(ctx.subscriptions.order_books.contains_key(&id), accepted);
+            assert_eq!(ctx.subscriptions.book_sync.book_gated(id), !accepted);
+        }
     }
 
     #[rstest]
@@ -3190,7 +4594,7 @@ mod tests {
         ctx.subscriptions.subscribe_new_markets = true;
         ctx.new_market_fetch_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
 
-        let slug_count = 6usize;
+        let slug_count = 6_usize;
         for idx in 0..slug_count {
             let slug = format!("asset-{idx}-updown-5m-1");
             handle_market_message(make_new_market(&slug, true), &ctx);
@@ -3697,6 +5101,7 @@ mod tests {
     struct TestServerState {
         gamma_response: Arc<tokio::sync::Mutex<Option<Value>>>,
         clob_market_by_condition: Arc<tokio::sync::Mutex<AHashMap<String, Value>>>,
+        clob_requests: Arc<AtomicUsize>,
         market_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
         market_cache_probe: Arc<Mutex<Option<CacheProbe>>>,
         market_cache_at_connect: Arc<Mutex<Vec<bool>>>,
@@ -3722,6 +5127,7 @@ mod tests {
         State(state): State<TestServerState>,
         Path(condition_id): Path<String>,
     ) -> (StatusCode, Json<Value>) {
+        state.clob_requests.fetch_add(1, Ordering::Relaxed);
         let body = state.clob_market_by_condition.lock().await;
         if let Some(value) = body.get(&condition_id) {
             (StatusCode::OK, Json(value.clone()))
@@ -4819,13 +6225,17 @@ mod tests {
             .insert(yes.id());
         ctx.subscriptions.active_quote_subs.insert(no.id());
         ctx.subscriptions.active_delta_subs.insert(no.id());
-        let closed_recovery = ctx.subscriptions.book_sync.claim_recovery(no.id()).unwrap();
+        let closed_recovery = ctx
+            .subscriptions
+            .book_sync
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, no.id())
+            .unwrap();
         let other_id = InstrumentId::from("0xOTHER-0xTOKEN.POLYMARKET");
         ctx.subscriptions.active_delta_subs.insert(other_id);
         let other_recovery = ctx
             .subscriptions
             .book_sync
-            .claim_recovery(other_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, other_id)
             .unwrap();
         ctx.subscriptions
             .book_integrity
@@ -4960,6 +6370,7 @@ mod tests {
             &ctx.subscriptions.closed_condition_ids,
             &ctx.resolve_poll_watchlist,
             &ctx.instruments,
+            None,
             &stub_position_opened_event(yes.id()),
         );
 
@@ -5013,6 +6424,7 @@ mod tests {
             &ctx.subscriptions.closed_condition_ids,
             &ctx.resolve_poll_watchlist,
             &ctx.instruments,
+            None,
             &stub_position_opened_event(yes.id()),
         );
         update_resolve_watchlist_from_position_event_serialized(
@@ -5020,6 +6432,7 @@ mod tests {
             &ctx.subscriptions.closed_condition_ids,
             &ctx.resolve_poll_watchlist,
             &ctx.instruments,
+            None,
             &stub_position_opened_event(no.id()),
         );
 
@@ -5094,7 +6507,12 @@ mod tests {
             .subscriptions
             .ws_open_tokens
             .insert(Ustr::from(inst_no.raw_symbol().as_str()));
-        pause_resolve_watch_entries(&client.resolve_poll_watchlist, &["0xCOND-REQ".to_string()]);
+        pause_resolve_watch_entries(
+            &client.resolve_poll_watchlist,
+            &["0xCOND-REQ".to_string()],
+            UnixNanos::from(u64::MAX),
+            DurationNanos::ZERO,
+        );
 
         let request = RequestCustomData::new(
             ClientId::from("POLYMARKET"),
@@ -5289,6 +6707,7 @@ mod tests {
             &[TEST_CONDITION_ID.into()],
             ResolveBatchErrorMode::Continue,
             true,
+            true,
         )
         .await;
         assert_eq!(stats.fetched_markets, 1);
@@ -5302,6 +6721,103 @@ mod tests {
                 .contains(TEST_CONDITION_ID)
         );
         assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn resolution_fallback_backs_off_missing_markets(
+        #[values("gamma", "clob", "manual")] recovery: &str,
+    ) {
+        let state = TestServerState::default();
+        let mut missing = make_gamma_market_value_with_outcome_prices(
+            "0xMISSING",
+            "[\"101\",\"202\"]",
+            None,
+            Some(false),
+            Some(false),
+        );
+        let mut healthy = missing.clone();
+        healthy["conditionId"] = "0xHEALTHY".into();
+        healthy["clobTokenIds"] = "[\"303\",\"404\"]".into();
+        healthy["closed"] = true.into();
+        healthy["outcomePrices"] = "[\"1\",\"0\"]".into();
+        *state.gamma_response.lock().await = Some(serde_json::json!([healthy.clone()]));
+        let addr = start_mock_server(state.clone()).await;
+        let (client, mut data_rx) = create_test_client(addr);
+        let clock = Box::leak(Box::new(AtomicTime::new(false, UnixNanos::default())));
+        let mut ctx = client.resolution_context();
+        ctx.clock = clock;
+
+        for market in [missing.clone(), healthy] {
+            let instrument = instrument_from_gamma_fixture(market);
+            cache_instrument_unchecked(
+                &ctx.instruments,
+                &ctx.subscriptions.token_meta,
+                &instrument,
+            );
+            upsert_resolve_watch_entry_from_instrument(
+                &ctx.watchlist,
+                &instrument,
+                PositionId::new(instrument.raw_symbol().as_str()),
+            );
+        }
+        let poll = async |backoff_clob| {
+            let condition_ids = ctx.watchlist.read().keys().cloned().collect::<Vec<_>>();
+            fetch_and_apply_resolutions_by_condition_ids(
+                client.provider.http_client(),
+                &client.clob_public_client,
+                &ctx,
+                &condition_ids,
+                ResolveBatchErrorMode::Continue,
+                false,
+                backoff_clob,
+            )
+            .await
+        };
+
+        let stats = poll(true).await;
+        assert_eq!(stats.emitted_condition_ids, vec!["0xHEALTHY"]);
+        assert_eq!(stats.failed_condition_ids, vec!["0xMISSING"]);
+        *state.gamma_response.lock().await = None;
+        let second = DurationNanos::from_secs(1);
+
+        for (attempt, delay) in [60, 120, 240, 480, 900, 900].into_iter().enumerate() {
+            clock.increment_time(second * (delay - 1)).unwrap();
+            poll(true).await;
+            assert_eq!(state.clob_requests.load(Ordering::Relaxed), attempt + 1);
+            clock.increment_time(second).unwrap();
+            assert_eq!(poll(true).await.failed_condition_ids, vec!["0xMISSING"]);
+            assert_eq!(state.clob_requests.load(Ordering::Relaxed), attempt + 2);
+        }
+
+        if recovery == "gamma" {
+            missing["closed"] = true.into();
+            missing["outcomePrices"] = "[\"1\",\"0\"]".into();
+            *state.gamma_response.lock().await = Some(serde_json::json!([missing]));
+        } else {
+            state.clob_market_by_condition.lock().await.insert(
+                "0xMISSING".into(),
+                make_clob_market_value("0xMISSING", "101", "202", false),
+            );
+
+            if recovery == "clob" {
+                clock.increment_time(second * 900).unwrap();
+                assert!(poll(true).await.emitted_condition_ids.is_empty());
+            }
+            state.clob_market_by_condition.lock().await.insert(
+                "0xMISSING".into(),
+                make_clob_market_value("0xMISSING", "101", "202", true),
+            );
+        }
+        assert_eq!(
+            poll(recovery != "manual").await.emitted_condition_ids,
+            vec!["0xMISSING"]
+        );
+        assert!(ctx.watchlist.read().is_empty());
+        assert_eq!(
+            count_instrument_close_events(&from_fn(|| data_rx.try_recv().ok()).collect::<Vec<_>>()),
+            2
+        );
     }
 
     #[rstest]
@@ -5499,6 +7015,7 @@ mod tests {
             &ws_ctx.resolve_context(),
             &["0xCOND-REQ".to_string()],
             ResolveBatchErrorMode::StopOnFirstError,
+            true,
             true,
         )
         .await;
@@ -5704,7 +7221,12 @@ mod tests {
             &inst_no,
             PositionId::new("P-2"),
         );
-        pause_resolve_watch_entries(&client.resolve_poll_watchlist, &["0xCOND-REQ".to_string()]);
+        pause_resolve_watch_entries(
+            &client.resolve_poll_watchlist,
+            &["0xCOND-REQ".to_string()],
+            UnixNanos::from(u64::MAX),
+            DurationNanos::ZERO,
+        );
 
         let params = Params::new(
             [(
@@ -6207,7 +7729,11 @@ mod tests {
         client
             .subscriptions
             .book_sync
-            .request_recovery(sibling_id, Instant::now());
+            .request_recovery_if_subscribed(
+                &client.subscriptions.active_delta_subs,
+                sibling_id,
+                Instant::now(),
+            );
         client
             .subscriptions
             .order_books
@@ -6884,18 +8410,25 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn auto_load_filtered_open_resolution_subscription_clears_intent() {
-        let state = ScriptedAutoLoadServerState::new(
-            vec![ScriptedAutoLoadReply::ok(serde_json::json!([
-                gamma_market_recheck_fixture_value()
-            ]))],
-            vec![],
-        );
-        let addr = start_scripted_auto_load_test_server(state).await;
+    async fn auto_load_filtered_open_resolution_subscription_clears_intent(
+        #[values(false, true)] superseded: bool,
+    ) {
+        let mut market = gamma_market_recheck_fixture_value();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let payload = serde_json::json!([market.clone()]);
+        let reply = if superseded {
+            ScriptedAutoLoadReply::gated(payload, release.clone())
+        } else {
+            ScriptedAutoLoadReply::ok(payload)
+        };
+
+        let state = ScriptedAutoLoadServerState::new(vec![reply], vec![]);
+        let addr = start_scripted_auto_load_test_server(state.clone()).await;
         let (mut client, _data_rx) = create_test_client(addr);
+        let expiry = "2099-12-01T00:00:00Z".parse().unwrap();
         client.add_instrument_filter(Arc::new(crate::filters::PredicateFilter::new(
-            "reject-all",
-            |_| false,
+            "reject-current",
+            move |instrument| superseded && instrument.expiration_ns() != Some(expiry),
         )));
         client.config.auto_load_debounce_ms = 0;
         client.config.auto_load_max_retries = 0;
@@ -6912,6 +8445,28 @@ mod tests {
                 None,
             ))
             .expect("status subscription should queue auto-load");
+
+        if superseded {
+            wait_until_async(
+                || async { !state.queries.lock().is_empty() },
+                StdDuration::from_secs(3),
+            )
+            .await;
+            market["endDate"] = serde_json::json!("2099-12-01T00:00:00Z");
+            let current =
+                parse_markets_with_transient(&[from_value(market).unwrap()], UnixNanos::from(25)).0;
+            let instrument = current
+                .iter()
+                .find(|instrument| instrument.id() == instrument_id)
+                .unwrap();
+            cache_instrument_unchecked(
+                &client.instruments,
+                &client.subscriptions.token_meta,
+                instrument,
+            );
+            release.add_permits(1);
+        }
+
         wait_until_async(
             || {
                 let client = &client;
@@ -6932,6 +8487,13 @@ mod tests {
                 .resolve_poll_watchlist
                 .read()
                 .contains_key(&TEST_CONDITION_ID.to_string())
+        );
+        assert_eq!(
+            client
+                .instruments
+                .get_cloned(&instrument_id)
+                .and_then(|instrument| instrument.expiration_ns()),
+            superseded.then_some(expiry),
         );
     }
 
@@ -7447,9 +9009,10 @@ mod tests {
         client.reset_client();
         let applied = apply_live_instrument(
             &old_ctx.subscriptions.closed_condition_ids,
-            &old_ctx.instrument_update_state,
+            &old_ctx.instrument_update_state.lock(),
             &old_ctx.instruments,
             &old_ctx.subscriptions.token_meta,
+            true,
             &instrument,
             |_| published = true,
         );
@@ -8388,6 +9951,7 @@ mod tests {
             &[TEST_CONDITION_ID.into()],
             ResolveBatchErrorMode::Continue,
             true,
+            true,
         )
         .await;
 
@@ -8521,13 +10085,14 @@ mod tests {
         let refresh = spawn(move || {
             apply_live_instrument(
                 &closed,
-                &update_state,
+                &update_state.lock(),
                 &instruments,
                 &token_meta,
+                true,
                 &replacement,
                 |instrument| {
                     data_sender
-                        .send(DataEvent::Data(instrument.clone().into()))
+                        .send(DataEvent::Data(instrument.unwrap().clone().into()))
                         .unwrap();
                 },
             )
@@ -8623,6 +10188,7 @@ mod tests {
             &client.resolution_context(),
             &[TEST_CONDITION_ID.into(), "0xMISSING".into()],
             error_mode,
+            true,
             true,
         )
         .await;
@@ -8808,6 +10374,7 @@ mod tests {
                 &[TEST_CONDITION_ID.into()],
                 ResolveBatchErrorMode::Continue,
                 false,
+                true,
             )
             .await;
         }
@@ -11398,7 +12965,11 @@ mod tests {
             client
                 .subscriptions
                 .book_sync
-                .request_recovery(id, Instant::now());
+                .request_recovery_if_subscribed(
+                    &client.subscriptions.active_delta_subs,
+                    id,
+                    Instant::now(),
+                );
             client
                 .subscriptions
                 .order_books
@@ -11971,7 +13542,7 @@ mod tests {
         assert_eq!(quote.ask_size, Quantity::from("300.00"));
         assert_eq!(
             quote.ts_event,
-            UnixNanos::from(1_700_000_003_000_000_000u64),
+            UnixNanos::from(1_700_000_003_000_000_000_u64),
         );
         assert_eq!(
             ctx.subscriptions
@@ -11995,7 +13566,7 @@ mod tests {
                 Price::from("0.51"),
                 Quantity::from("100.00"),
                 Quantity::from("75.00"),
-                UnixNanos::from(1_700_000_002_000_000_000u64),
+                UnixNanos::from(1_700_000_002_000_000_000_u64),
                 UnixNanos::default(),
             ),
         );
@@ -12012,7 +13583,7 @@ mod tests {
         assert_eq!(quote.ask_size, Quantity::from("0.00"));
         assert_eq!(
             quote.ts_event,
-            UnixNanos::from(1_700_000_003_000_000_000u64),
+            UnixNanos::from(1_700_000_003_000_000_000_u64),
         );
     }
 
@@ -12036,9 +13607,11 @@ mod tests {
             ),
             &ctx,
         );
-        ctx.subscriptions
-            .book_sync
-            .request_recovery(instrument_id, Instant::now());
+        ctx.subscriptions.book_sync.request_recovery_if_subscribed(
+            &ctx.subscriptions.active_delta_subs,
+            instrument_id,
+            Instant::now(),
+        );
         ctx.subscriptions.last_quotes.insert(
             instrument_id,
             QuoteTick::new(
@@ -12047,7 +13620,7 @@ mod tests {
                 Price::from("0.51"),
                 Quantity::from("12.00"),
                 Quantity::from("13.00"),
-                UnixNanos::from(1_700_000_002_000_000_000u64),
+                UnixNanos::from(1_700_000_002_000_000_000_u64),
                 UnixNanos::default(),
             ),
         );
@@ -12086,7 +13659,7 @@ mod tests {
             .order_books
             .get_mut(&instrument_id)
             .unwrap()
-            .ts_last = UnixNanos::from(1_700_000_004_000_000_000u64);
+            .ts_last = UnixNanos::from(1_700_000_004_000_000_000_u64);
 
         let last_quote = QuoteTick::new(
             instrument_id,
@@ -12094,7 +13667,7 @@ mod tests {
             Price::from("0.51"),
             Quantity::from("12.00"),
             Quantity::from("13.00"),
-            UnixNanos::from(1_700_000_002_000_000_000u64),
+            UnixNanos::from(1_700_000_002_000_000_000_u64),
             UnixNanos::default(),
         );
         ctx.subscriptions
@@ -12185,7 +13758,7 @@ mod tests {
         assert_eq!(book.best_bid_size(), Some(Quantity::from("50.00")));
         assert_eq!(book.best_ask_price(), Some(Price::from("0.52")));
         assert_eq!(book.best_ask_size(), Some(Quantity::from("300.00")));
-        assert_eq!(book.ts_last, UnixNanos::from(1_700_000_002_000_000_000u64),);
+        assert_eq!(book.ts_last, UnixNanos::from(1_700_000_002_000_000_000_u64),);
     }
 
     #[rstest]
@@ -12260,7 +13833,7 @@ mod tests {
         assert_eq!(book.best_bid_size(), Some(Quantity::from("50.00")));
         assert_eq!(book.best_ask_price(), Some(Price::from("0.52")));
         assert_eq!(book.best_ask_size(), Some(Quantity::from("300.00")));
-        assert_eq!(book.ts_last, UnixNanos::from(1_700_000_002_000_000_000u64),);
+        assert_eq!(book.ts_last, UnixNanos::from(1_700_000_002_000_000_000_u64),);
     }
 
     #[rstest]
@@ -12274,7 +13847,7 @@ mod tests {
             Price::from("0.51"),
             Quantity::from("100.00"),
             Quantity::from("75.00"),
-            UnixNanos::from(1_700_000_004_000_000_000u64),
+            UnixNanos::from(1_700_000_004_000_000_000_u64),
             UnixNanos::default(),
         );
         ctx.subscriptions.last_quotes.insert(instrument_id, latest);
@@ -12344,7 +13917,7 @@ mod tests {
         assert!(emitted_quotes(&mut data_rx).is_empty());
         assert_eq!(
             latest.ts_event,
-            UnixNanos::from(1_700_000_003_000_000_000u64)
+            UnixNanos::from(1_700_000_003_000_000_000_u64)
         );
         assert_eq!(latest.bid_price, first.bid_price);
         assert_eq!(latest.ask_price, first.ask_price);
@@ -12408,7 +13981,7 @@ mod tests {
                 Price::from("0.51"),
                 Quantity::from("100.00"),
                 Quantity::from("75.00"),
-                UnixNanos::from(1_700_000_002_000_000_000u64),
+                UnixNanos::from(1_700_000_002_000_000_000_u64),
                 UnixNanos::default(),
             ),
         );
@@ -12422,7 +13995,7 @@ mod tests {
                 .get(&instrument_id)
                 .unwrap()
                 .ts_event,
-            UnixNanos::from(1_700_000_002_000_000_000u64)
+            UnixNanos::from(1_700_000_002_000_000_000_u64)
         );
     }
 
@@ -12568,7 +14141,7 @@ mod tests {
         assert_eq!(updates[0].ask_size, Quantity::from("46394.26"));
         assert_eq!(
             updates[0].ts_event,
-            UnixNanos::from(1_786_179_143_001_000_000u64)
+            UnixNanos::from(1_786_179_143_001_000_000_u64)
         );
         assert_eq!(
             ctx.subscriptions
@@ -12683,12 +14256,21 @@ mod tests {
         handle_market_message(change, &ctx);
 
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
-        assert!(
-            !ctx.subscriptions
-                .book_integrity
-                .lock()
-                .contains_key(&instrument_id)
-        );
+
+        {
+            let integrity = ctx.subscriptions.book_integrity.lock();
+            let state = &integrity[&instrument_id];
+            assert!(!state.is_stale_snapshot(UnixNanos::default(), None));
+            assert!(!state.snapshot_verified());
+            let ts = UnixNanos::from(1_700_000_001_000_000_000);
+            assert!(state.snapshot_tick_mismatch(Some("0.001"), ts, []));
+            assert!(!state.snapshot_tick_mismatch(Some("0.01"), ts, []));
+            assert!(state.snapshot_tick_mismatch(None, UnixNanos::from(ts.as_u64() - 1), []));
+            assert!(!state.snapshot_tick_mismatch(None, ts, ["0.50"]));
+            assert!(state.snapshot_tick_mismatch(None, ts, ["0.505"]));
+            assert!(state.snapshot_tick_mismatch(Some("0.01"), ts, ["0.505"]));
+        }
+
         assert!(ctx.subscriptions.last_quotes.contains_key(&instrument_id));
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
 
@@ -12716,11 +14298,16 @@ mod tests {
     }
 
     #[rstest]
-    fn pending_drops_price_change_until_snapshot() {
+    fn pending_drops_price_change_until_snapshot(
+        #[values("", "different")] hash: &str,
+        #[values(None, Some("snapshot"))] snapshot_hash: Option<&str>,
+        #[values(false, true)] effective: bool,
+    ) {
         let asset_id_str = "0xTOKEN2";
         let market = "0xMARKET";
 
-        let (ctx, mut data_rx) = make_ws_ctx();
+        let (mut ctx, mut data_rx) = make_ws_ctx();
+        ctx.compute_effective_deltas = effective;
         let inst = seed_instrument(
             &ctx,
             asset_id_str,
@@ -12732,10 +14319,13 @@ mod tests {
         let recovery = ctx
             .subscriptions
             .book_sync
-            .claim_recovery(instrument_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
             .unwrap();
 
-        let pc = make_price_change(market, asset_id_str, "0.50", "20");
+        let mut pc = make_price_change(market, asset_id_str, "0.50", "20");
+        if let MarketWsMessage::PriceChange(change) = &mut pc {
+            change.price_changes[0].hash = hash.to_string();
+        }
         handle_market_message(pc, &ctx);
 
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
@@ -12753,7 +14343,19 @@ mod tests {
             unreachable!("make_snapshot must return a book message");
         };
 
-        handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+        snapshot.timestamp = "1700000001998".to_string();
+        snapshot.hash = snapshot_hash.map(str::to_string);
+
+        for _ in 0..3 {
+            assert!(recovery.begin_replacement());
+            recovery.gate.open();
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            assert!(matches!(
+                &*recovery.outcome.borrow(),
+                BookRecoveryOutcome::Rejected(PolymarketWsError::InvalidSnapshot(message))
+                if message == "Book snapshot predates an update"
+            ));
+        }
         assert!(!recovery.is_accepted());
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
@@ -12782,6 +14384,66 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[rstest]
+    fn matching_hash_recovers_lagging_snapshots(#[values(false, true)] effective: bool) {
+        let (mut ctx, mut data_rx, instrument_id, mut snapshot) = integrity_context(effective);
+        collect_delta_batches(&mut data_rx);
+        ctx.book_snapshot_timeout = Duration::ZERO;
+        handle_book_reconnect(&ctx, None);
+        snapshot.timestamp = "1794388079083".to_string();
+        hash_snapshot(&mut snapshot);
+        let MarketWsMessage::PriceChange(mut pc) =
+            integrity_change(&snapshot, "0.5", "23", snapshot.hash.as_deref().unwrap())
+        else {
+            unreachable!()
+        };
+
+        pc.timestamp = "1794388079085".to_string();
+        let mut rejected = snapshot.clone();
+        rejected.timestamp = pc.timestamp.clone();
+
+        for message in [
+            MarketWsMessage::PriceChange(pc.clone()),
+            MarketWsMessage::Book(rejected),
+        ] {
+            let recovery = ctx
+                .subscriptions
+                .book_sync
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
+                .unwrap();
+            handle_market_message(message, &ctx);
+            assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
+            assert!(data_rx.try_recv().is_err());
+            assert!(recovery.begin_replacement());
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            assert!(!recovery.is_accepted());
+            assert!(data_rx.try_recv().is_err());
+            recovery.gate.open();
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            assert!(recovery.is_accepted());
+            assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
+            let batches = collect_delta_batches(&mut data_rx);
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].deltas.len(), 5);
+            assert_eq!(batches[0].deltas[0].action, BookAction::Clear);
+            assert_eq!(
+                batches[0].ts_event,
+                UnixNanos::from(1_794_388_079_083_000_000_u64)
+            );
+            assert!(
+                batches[0]
+                    .deltas
+                    .iter()
+                    .all(|delta| delta.flags & RecordFlag::F_SNAPSHOT as u8 != 0)
+            );
+        }
+
+        pc.timestamp = "1794388079087".to_string();
+        pc.price_changes[0].size = "24".to_string();
+        handle_market_message(MarketWsMessage::PriceChange(pc), &ctx);
+        assert_eq!(collect_delta_batches(&mut data_rx).len(), 1);
     }
 
     #[rstest]
@@ -12920,13 +14582,14 @@ mod tests {
         let apply_gamma = || {
             apply_live_instrument(
                 &ctx.subscriptions.closed_condition_ids,
-                &ctx.instrument_update_state,
+                &ctx.instrument_update_state.lock(),
                 &ctx.instruments,
                 &ctx.subscriptions.token_meta,
+                true,
                 &gamma_instrument,
                 |instrument| {
                     ctx.data_sender
-                        .send(DataEvent::Data(instrument.clone().into()))
+                        .send(DataEvent::Data(instrument.unwrap().clone().into()))
                         .expect("data event receiver");
                 },
             )
@@ -13039,13 +14702,14 @@ mod tests {
             stub_instrument(asset_id, Price::from("0.01"), Quantity::from("0.01"));
         assert!(apply_live_instrument(
             &ctx.subscriptions.closed_condition_ids,
-            &ctx.instrument_update_state,
+            &ctx.instrument_update_state.lock(),
             &ctx.instruments,
             &ctx.subscriptions.token_meta,
+            true,
             &gamma_instrument,
             |instrument| {
                 ctx.data_sender
-                    .send(DataEvent::Data(instrument.clone().into()))
+                    .send(DataEvent::Data(instrument.unwrap().clone().into()))
                     .expect("data event receiver");
             },
         ));
@@ -13154,9 +14818,11 @@ mod tests {
         let instrument_id = inst.id();
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
         ctx.subscriptions.active_quote_subs.insert(instrument_id);
-        ctx.subscriptions
-            .book_sync
-            .request_recovery(instrument_id, Instant::now());
+        ctx.subscriptions.book_sync.request_recovery_if_subscribed(
+            &ctx.subscriptions.active_delta_subs,
+            instrument_id,
+            Instant::now(),
+        );
 
         let snap = MarketWsMessage::Book(PolymarketBookSnapshot {
             market: Ustr::from("0xMARKET"),
@@ -13208,9 +14874,11 @@ mod tests {
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
         ctx.subscriptions.active_quote_subs.insert(instrument_id);
         if already_pending {
-            ctx.subscriptions
-                .book_sync
-                .request_recovery(instrument_id, Instant::now());
+            ctx.subscriptions.book_sync.request_recovery_if_subscribed(
+                &ctx.subscriptions.active_delta_subs,
+                instrument_id,
+                Instant::now(),
+            );
         }
 
         // The mismatch-triggered recovery resubscribes the token; keep it owned
@@ -13527,6 +15195,11 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Release);
         client.disconnect().await.unwrap();
         assert!(ctx.subscriptions.book_integrity.lock().is_empty());
+        assert!(
+            ctx.subscriptions
+                .book_sync
+                .has_accepted_snapshot(instrument_id)
+        );
         assert_eq!(
             consumer.bids_as_map(None),
             ctx.subscriptions
@@ -13557,6 +15230,21 @@ mod tests {
         assert_eq!(consumer.bids_as_map(None), book.bids_as_map(None));
         assert_eq!(consumer.asks_as_map(None), book.asks_as_map(None));
         assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
+        drop(book);
+
+        client
+            .subscriptions
+            .unsubscribe(instrument_id, SubscriptionKind::Deltas);
+        assert!(
+            client
+                .subscriptions
+                .add_delta_subscription_intent(instrument_id, effective)
+        );
+        assert!(
+            !ctx.subscriptions
+                .book_sync
+                .has_accepted_snapshot(instrument_id)
+        );
     }
 
     #[rstest]
@@ -13585,12 +15273,18 @@ mod tests {
     fn integrity_snapshot_rejection_retains_incremental_high_water(
         #[values(false, true)] effective: bool,
         #[values(0, 10)] timeout_secs: u64,
+        #[values(false, true)] reset_integrity: bool,
     ) {
         let (mut ctx, mut rx, instrument_id, snapshot) = integrity_context(effective);
         collect_delta_batches(&mut rx);
         ctx.book_snapshot_timeout = Duration::from_secs(timeout_secs);
         handle_market_message(integrity_change(&snapshot, "0.4", "17", "opaque"), &ctx);
         assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+
+        if reset_integrity {
+            ctx.subscriptions.book_integrity.lock().clear();
+        }
+
         ctx.subscriptions.book_sync.seed_pending_snapshots(
             &ctx.subscriptions.active_delta_subs,
             &[instrument_id],
@@ -13601,6 +15295,10 @@ mod tests {
         rejected.timestamp = "1700000003000".to_string();
         handle_market_message(MarketWsMessage::Book(rejected), &ctx);
         assert!(!ctx.subscriptions.order_books.contains_key(&instrument_id));
+        handle_market_message(
+            integrity_change(&snapshot, "0.4", "11", snapshot.hash.as_deref().unwrap()),
+            &ctx,
+        );
         handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
         assert!(collect_delta_batches(&mut rx).is_empty());
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
@@ -13711,6 +15409,7 @@ mod tests {
     #[rstest]
     fn integrity_malformed_change_recovers_without_publishing_partial_group(
         #[values(false, true)] effective: bool,
+        #[values(false, true)] reseeded: bool,
     ) {
         let (ctx, mut rx, instrument_id, mut snapshot) = integrity_context(effective);
         assert_eq!(collect_delta_batches(&mut rx).len(), 1);
@@ -13723,6 +15422,17 @@ mod tests {
         snapshot.timestamp = "1700000002000".to_string();
         snapshot.bids[0].size = "17".to_string();
         hash_snapshot(&mut snapshot);
+        if reseeded {
+            let ts_event = parse_timestamp_ms(&snapshot.timestamp).unwrap();
+            let mut integrity =
+                BookIntegrity::expect_tick(Price::from("0.01").as_decimal(), ts_event);
+            integrity.record_publication(ts_event);
+            integrity.accept_snapshot(ts_event, true);
+            ctx.subscriptions
+                .book_integrity
+                .lock()
+                .insert(instrument_id, integrity);
+        }
 
         let MarketWsMessage::PriceChange(mut changes) =
             integrity_change(&snapshot, "0.4", "17", snapshot.hash.as_deref().unwrap())
@@ -14072,7 +15782,7 @@ mod tests {
         assert_eq!(book.asks_as_map(None), baseline.asks_as_map(None));
         assert_eq!(
             book.asks_as_map(None)[&rust_decimal::Decimal::new(7, 2)],
-            rust_decimal::Decimal::new(6991471, 1),
+            rust_decimal::Decimal::new(6_991_471, 1),
         );
     }
 
@@ -14242,7 +15952,7 @@ mod tests {
         let recovery = ctx
             .subscriptions
             .book_sync
-            .claim_recovery(instrument_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
             .unwrap();
         assert!(recovery.begin_replacement());
         recovery.gate.open();
@@ -14290,9 +16000,12 @@ mod tests {
         let instrument_id = instrument.id();
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
         ctx.subscriptions.active_quote_subs.insert(instrument_id);
-        ctx.subscriptions
-            .book_sync
-            .request_recovery(instrument_id, Instant::now());
+        ctx.subscriptions.book_sync.request_recovery_if_subscribed(
+            &ctx.subscriptions.active_delta_subs,
+            instrument_id,
+            Instant::now(),
+        );
+
         // Polymarket sends bids ascending and asks descending, so best-of-book is last
         let expected_top = (
             snapshot
@@ -14323,6 +16036,180 @@ mod tests {
             DataEvent::Data(NautilusData::BookDeltas(_))
         ));
         assert!(matches!(events[1], DataEvent::Data(NautilusData::Quote(_))));
+    }
+
+    #[rstest]
+    #[case::wire_ordinary(false, false)]
+    #[case::effective_ordinary(true, false)]
+    #[case::wire_crossing(false, true)]
+    #[case::effective_crossing(true, true)]
+    #[ignore = "Criterion price-change book application benchmark"]
+    fn price_change_book_application_benchmark(
+        #[case] compute_effective_deltas: bool,
+        #[case] crossing: bool,
+    ) {
+        let messages: Vec<MarketWsMessage> = serde_json::from_str(include_str!(
+            "../../test_data/ws_market_price_change_crossing_burst.json"
+        ))
+        .unwrap();
+
+        let MarketWsMessage::Book(snapshot) = &messages[0] else {
+            panic!("capture must start with a book");
+        };
+
+        let (mut ctx, _data_rx) = make_ws_ctx();
+        ctx.compute_effective_deltas = compute_effective_deltas;
+        let instrument = seed_instrument(
+            &ctx,
+            snapshot.asset_id.as_str(),
+            Price::from("0.001"),
+            Quantity::from("0.01"),
+        );
+        let instrument_id = instrument.id();
+        ctx.subscriptions.active_delta_subs.insert(instrument_id);
+
+        let update_index = if crossing { messages.len() - 4 } else { 1 };
+        for message in &messages[..update_index] {
+            handle_market_message(message.clone(), &ctx);
+        }
+
+        let MarketWsMessage::PriceChange(quotes) = &messages[update_index] else {
+            panic!("capture must contain a price change");
+        };
+
+        let changes: Vec<_> = quotes
+            .price_changes
+            .iter()
+            .filter(|change| change.asset_id == snapshot.asset_id)
+            .collect();
+        let meta = *ctx
+            .subscriptions
+            .token_meta
+            .get(&snapshot.asset_id)
+            .unwrap();
+        let state = BookIntegrity::default();
+        let ts_event = parse_timestamp_ms(&quotes.timestamp).unwrap();
+        let ts_init = ts_event;
+        let seed = ctx
+            .subscriptions
+            .order_books
+            .get(&instrument_id)
+            .unwrap()
+            .clone();
+
+        let parse = || {
+            let ts_event = parse_timestamp_ms(black_box(&quotes.timestamp)).unwrap();
+            let deltas = parse_book_deltas(
+                black_box(&changes),
+                meta.instrument_id,
+                meta.price_precision,
+                meta.size_precision,
+                ts_event,
+                ts_init,
+            )
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()
+            .unwrap();
+            OrderBookDeltas::new(meta.instrument_id, deltas)
+        };
+
+        let apply = || {
+            let ts_event = parse_timestamp_ms(black_box(&quotes.timestamp)).unwrap();
+            apply_book_changes(&ctx, meta, black_box(&changes), ts_event, ts_init, &state)
+                .unwrap()
+                .unwrap()
+        };
+
+        let parsed = parse();
+        let applied = apply();
+        let mut expected = parsed.clone();
+        if crossing {
+            expected.deltas[0].flags = 0;
+
+            for (price, flags) in [("0.311", 0), ("0.301", RecordFlag::F_LAST as u8)] {
+                let order = BookOrder::new(
+                    OrderSide::Buy,
+                    Price::from(price),
+                    Quantity::zero(meta.size_precision),
+                    0,
+                );
+
+                expected.deltas.push(OrderBookDelta::new(
+                    instrument_id,
+                    BookAction::Delete,
+                    order,
+                    flags,
+                    0,
+                    ts_event,
+                    ts_init,
+                ));
+            }
+        }
+
+        let book = ctx.subscriptions.order_books.get(&instrument_id).unwrap();
+
+        let (best_bid, best_ask) = if crossing {
+            ("0.290", "0.301")
+        } else {
+            ("0.301", "0.397")
+        };
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(parsed.deltas.len(), 1);
+        assert_eq!(applied.instrument_id, expected.instrument_id);
+        assert_eq!(applied.flags, expected.flags);
+        assert_eq!(applied.sequence, expected.sequence);
+        assert_eq!(applied.ts_event, expected.ts_event);
+        assert_eq!(applied.ts_init, expected.ts_init);
+        assert_eq!(applied.deltas.len(), expected.deltas.len());
+
+        for (actual, expected) in applied.deltas.iter().zip(&expected.deltas) {
+            assert_eq!(actual.instrument_id, expected.instrument_id);
+            assert_eq!(actual.action, expected.action);
+            assert_eq!(actual.order.side, expected.order.side);
+            assert_eq!(actual.order.price, expected.order.price);
+            assert_eq!(actual.order.size, expected.order.size);
+            assert_eq!(actual.order.order_id, expected.order.order_id);
+            assert_eq!(actual.flags, expected.flags);
+            assert_eq!(actual.sequence, expected.sequence);
+            assert_eq!(actual.ts_event, expected.ts_event);
+            assert_eq!(actual.ts_init, expected.ts_init);
+        }
+
+        assert_eq!(book.best_bid_price(), Some(Price::from(best_bid)));
+        assert_eq!(book.best_ask_price(), Some(Price::from(best_ask)));
+        drop(book);
+
+        let mode = if compute_effective_deltas {
+            "effective"
+        } else {
+            "wire"
+        };
+
+        let workload = if crossing { "crossing" } else { "ordinary" };
+
+        let reset = || {
+            ctx.subscriptions
+                .order_books
+                .insert(instrument_id, seed.clone());
+        };
+
+        let mut criterion = Criterion::default()
+            .warm_up_time(StdDuration::from_secs(1))
+            .measurement_time(StdDuration::from_secs(3));
+        let mut group =
+            criterion.benchmark_group(format!("dispatch/book_application/{mode}/{workload}"));
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("parse_only", |b| {
+            b.iter_batched(reset, |()| black_box(parse()), BatchSize::PerIteration);
+        });
+
+        group.bench_function("with_book", |b| {
+            b.iter_batched(reset, |()| black_box(apply()), BatchSize::PerIteration);
+        });
+
+        group.finish();
+        criterion.final_summary();
     }
 
     #[rstest]
@@ -14887,9 +16774,11 @@ mod tests {
         let instrument_id = inst.id();
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
         ctx.subscriptions.active_quote_subs.insert(instrument_id);
-        ctx.subscriptions
-            .book_sync
-            .request_recovery(instrument_id, Instant::now());
+        ctx.subscriptions.book_sync.request_recovery_if_subscribed(
+            &ctx.subscriptions.active_delta_subs,
+            instrument_id,
+            Instant::now(),
+        );
 
         let prior = QuoteTick::new(
             instrument_id,
@@ -15016,7 +16905,72 @@ mod tests {
     }
 
     #[rstest]
-    fn pending_persists_when_snapshot_fails_to_seed() {
+    #[case::best_bid_ask(true)]
+    #[case::price_change(false)]
+    fn quote_waits_for_confirmed_tick_publication(#[case] best_bid_ask: bool) {
+        let asset_id_str = "0xTOKEN-GRID";
+        let market = "0xMARKET";
+
+        let (mut ctx, mut data_rx) = make_ws_ctx();
+        ctx.drop_quotes_missing_side = false;
+        let coarse = seed_instrument(
+            &ctx,
+            asset_id_str,
+            Price::from("0.01"),
+            Quantity::from("0.01"),
+        );
+        let id = coarse.id();
+        ctx.subscriptions.active_quote_subs.insert(id);
+        let message = if best_bid_ask {
+            make_best_bid_ask(market, asset_id_str, "0.5", "")
+        } else {
+            make_price_change(market, asset_id_str, "0.5", "20")
+        };
+
+        // A confirmed CLOB tick updates the cache and publishes under this lock
+        let publication = ctx.subscriptions.book_integrity.lock();
+        std::thread::scope(|scope| {
+            let handler = scope.spawn(|| handle_market_message(message, &ctx));
+            std::thread::sleep(StdDuration::from_millis(50));
+            assert!(
+                data_rx.try_recv().is_err(),
+                "quote published before the tick"
+            );
+
+            let fine = rebuild_instrument_with_tick_size(
+                &coarse,
+                "0.001",
+                UnixNanos::default(),
+                UnixNanos::default(),
+            )
+            .unwrap();
+            cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &fine);
+            ctx.data_sender.send(DataEvent::Data(fine.into())).unwrap();
+            drop(publication);
+            handler.join().unwrap();
+        });
+
+        let Ok(DataEvent::Data(NautilusData::Instrument(updated))) = data_rx.try_recv() else {
+            panic!("expected instrument before quote");
+        };
+        assert_eq!(updated.price_increment(), Price::from("0.001"));
+        let quotes = emitted_quotes(&mut data_rx);
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].ask_price, Price::from("0.999"));
+    }
+
+    #[rstest]
+    #[case::invalid_price("abc", "1700000000000", "Book snapshot could not be applied")]
+    #[case::invalid_timestamp(
+        "0.50",
+        "18446744073709551615",
+        "Timestamp overflow for '18446744073709551615'"
+    )]
+    fn pending_persists_when_snapshot_fails_to_seed(
+        #[case] price: &str,
+        #[case] timestamp: &str,
+        #[case] expected_error: &str,
+    ) {
         let asset_id_str = "0xTOKEN5";
         let market = "0xMARKET";
 
@@ -15029,15 +16983,28 @@ mod tests {
         );
         let instrument_id = inst.id();
         ctx.subscriptions.active_delta_subs.insert(instrument_id);
-        ctx.subscriptions
+        let recovery = ctx
+            .subscriptions
             .book_sync
-            .request_recovery(instrument_id, Instant::now());
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
+            .unwrap();
+        assert!(recovery.begin_replacement());
+        recovery.gate.open();
 
-        // An empty book is a usable snapshot; use an unparsable level so the
-        // snapshot still fails to seed.
-        let unusable = make_snapshot(market, asset_id_str, &[("abc", "5")]);
-        handle_market_message(unusable, &ctx);
+        let MarketWsMessage::Book(mut snapshot) =
+            make_snapshot(market, asset_id_str, &[(price, "5")])
+        else {
+            panic!("expected book snapshot");
+        };
 
+        snapshot.timestamp = timestamp.to_string();
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+
+        assert!(matches!(
+            &*recovery.outcome.borrow(),
+            BookRecoveryOutcome::Rejected(PolymarketWsError::InvalidSnapshot(message))
+            if message == expected_error
+        ));
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
         let events: Vec<DataEvent> = std::iter::from_fn(|| data_rx.try_recv().ok()).collect();
         assert!(
@@ -15078,10 +17045,11 @@ mod tests {
         handle_market_message(unusable(), &ctx);
 
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(ctx.subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(
             ctx.subscriptions
                 .book_sync
-                .claim_recovery(instrument_id)
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
                 .is_none(),
             "first unusable snapshot must own recovery"
         );
@@ -15119,10 +17087,11 @@ mod tests {
             "repeat unusable snapshot must not resubscribe again"
         );
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(ctx.subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(
             ctx.subscriptions
                 .book_sync
-                .claim_recovery(instrument_id)
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
                 .is_none(),
             "original episode must still own recovery"
         );
@@ -15691,7 +17660,7 @@ mod tests {
                 Price::from("0.54"),
                 Quantity::from("12.00"),
                 Quantity::from("13.00"),
-                UnixNanos::from(1_700_000_002_000_000_000u64),
+                UnixNanos::from(1_700_000_002_000_000_000_u64),
                 UnixNanos::default(),
             ),
         );
@@ -16030,11 +17999,14 @@ mod tests {
 
         while data_rx.try_recv().is_ok() {}
 
-        // Simulate a recovery in flight: the replayed snapshot diffs to
-        // nothing, but it is still the current book and must open the gate.
-        ctx.subscriptions
-            .book_sync
-            .request_recovery(instrument_id, Instant::now());
+        assert_eq!(
+            ctx.subscriptions.book_sync.request_recovery_if_subscribed(
+                &ctx.subscriptions.active_delta_subs,
+                instrument_id,
+                Instant::now(),
+            ),
+            BookSequenceOutcome::Recover
+        );
 
         handle_market_message(make_snapshot(market, asset_id_str, &levels), &ctx);
 
@@ -16075,7 +18047,7 @@ mod tests {
         let recovery = ctx
             .subscriptions
             .book_sync
-            .claim_recovery(instrument_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
             .unwrap();
         assert!(recovery.begin_replacement());
 
@@ -16129,7 +18101,7 @@ mod tests {
         assert!(
             ctx.subscriptions
                 .book_sync
-                .claim_recovery(instrument_id)
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
                 .is_some(),
             "empty snapshot must not own recovery",
         );
@@ -16155,7 +18127,7 @@ mod tests {
         let recovery = ctx
             .subscriptions
             .book_sync
-            .claim_recovery(instrument_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
             .unwrap();
         assert!(recovery.begin_replacement());
 
@@ -16618,7 +18590,7 @@ mod tests {
         // that same episode.
         ctx.subscriptions
             .book_sync
-            .claim_recovery(instrument_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
             .expect("pre-claim recovery");
 
         handle_market_message(
@@ -16628,10 +18600,13 @@ mod tests {
 
         while data_rx.try_recv().is_ok() {}
 
-        handle_market_message(
-            make_snapshot(market, asset_id_str, &[("0.45", "5"), ("0.51", "8")]),
-            &ctx,
-        );
+        let MarketWsMessage::Book(mut reseed) =
+            make_snapshot(market, asset_id_str, &[("0.45", "5"), ("0.51", "8")])
+        else {
+            panic!("expected snapshot");
+        };
+        reseed.timestamp = "1700000002000".to_string();
+        handle_market_message(MarketWsMessage::Book(reseed), &ctx);
 
         let batches = collect_delta_batches(&mut data_rx);
         assert_eq!(batches.len(), 1);
@@ -16773,10 +18748,11 @@ mod tests {
             "deltas before snapshot must be suppressed"
         );
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(ctx.subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(
             ctx.subscriptions
                 .book_sync
-                .claim_recovery(instrument_id)
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
                 .is_none(),
             "first delta must own recovery"
         );
@@ -16812,7 +18788,7 @@ mod tests {
         let recovery = ctx
             .subscriptions
             .book_sync
-            .claim_recovery(instrument_id)
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
             .unwrap();
         assert!(recovery.begin_replacement());
 
@@ -17050,10 +19026,11 @@ mod tests {
             crate::websocket::handler::HandlerCommand::CycleMarketSubscription { asset_ids: ids, .. }
             if ids == vec![asset_id.to_string()]
         ));
+        assert!(ctx.subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(
             ctx.subscriptions
                 .book_sync
-                .claim_recovery(instrument_id)
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
                 .is_none()
         );
     }
@@ -17084,10 +19061,11 @@ mod tests {
         handle_market_message(make_tick_change(market, asset_id, "0.001", "0.01"), &ctx);
 
         assert!(ctx.subscriptions.book_sync.book_gated(instrument_id));
+        assert!(ctx.subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(
             ctx.subscriptions
                 .book_sync
-                .claim_recovery(instrument_id)
+                .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, instrument_id)
                 .is_none(),
             "tick size change must own recovery"
         );

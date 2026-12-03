@@ -44,17 +44,14 @@ use super::{
         build_target_order_report, confirmed_filled_quantities,
         venue_leg_filled_before_and_quantity,
     },
-    reports::{fetch_collateral_balance_pusd, get_pusd_currency},
+    reports::get_pusd_currency,
     responses::{
         check_fok_status, confirm_modify_replacement, emit_market_order_quantity_update,
         emit_signed_base_quantity_update, fok_check_order_id, handle_batch_order_responses,
         handle_order_response, handle_single_order_response, handle_unknown_submit_result,
         reject_submit_order,
     },
-    submitter::{
-        MarketBuyFeeContext, MarketOrderSubmitRequest, UnknownSubmitError,
-        immediate_rejection_reason, submit_response_venue_order_id,
-    },
+    submitter::{UnknownSubmitError, immediate_rejection_reason, submit_response_venue_order_id},
     types::{BatchLimitOrderContext, LimitOrderSubmitRequest, classify_http_command_failure},
 };
 use crate::{
@@ -69,6 +66,8 @@ use crate::{
     },
     signing::eip712::OrderSigningContext,
 };
+
+const POLYMARKET_SUPPORTED_ORDER_TYPES: &[OrderType] = &[OrderType::Market, OrderType::Limit];
 
 impl PolymarketExecutionClient {
     pub(super) fn submit_limit_order(&self, order: OrderAny) {
@@ -161,8 +160,6 @@ impl PolymarketExecutionClient {
         };
 
         let token_id = instrument.raw_symbol().to_string();
-        let tick_size = instrument.price_increment();
-        let tick_decimals = u32::from(instrument.min_price_increment_precision());
         let side = order.order_side();
         let amount = order.quantity();
         let time_in_force = order.time_in_force();
@@ -193,7 +190,6 @@ impl PolymarketExecutionClient {
         };
 
         let submitter = self.submitter.clone();
-        let http_client = self.http_client.clone();
         let signature_type = self.config.signature_type;
         let emitter = self.emitter.clone();
         let clock = self.clock;
@@ -203,59 +199,60 @@ impl PolymarketExecutionClient {
         let ws_dispatch_state = self.ws_dispatch_state.clone();
         let pending_submits = self.pending_submits.clone();
         let pending_cancels = self.pending_cancels.clone();
+        let collateral_locks = self.collateral_locks.clone();
         let account_id = self.core.account_id;
         let size_precision = instrument.size_precision();
         let price_precision = instrument.price_precision();
 
         self.spawn_task("submit_market_order", async move {
-            let fee_context = if needs_fee_adjustment {
-                match fetch_collateral_balance_pusd(&http_client, signature_type).await {
-                    Ok(balance) => Some(MarketBuyFeeContext {
-                        user_pusd_balance: balance,
-                        fee_rate,
-                        fee_exponent,
-                        builder_taker_fee_rate: Decimal::ZERO,
-                    }),
-                    Err(e) => {
-                        emitter.emit_order_denied(
-                            &order,
-                            &OrderDeniedReason::ValidationFailed {
-                                detail: format!(
-                                    "Failed to fetch pUSD balance for fee adjustment: {e}"
-                                ),
-                            }
-                            .to_string(),
-                        );
-                        return Ok(());
+            let deny_market_order = |detail: String| {
+                emitter.emit_order_denied(
+                    &order,
+                    &OrderDeniedReason::ValidationFailed {
+                        detail: sanitize_error_text(&detail),
                     }
-                }
-            } else {
-                None
+                    .to_string(),
+                );
             };
 
-            let submission = match submitter
-                .prepare_market_order_submission(MarketOrderSubmitRequest {
-                    token_id,
-                    side,
-                    amount,
-                    time_in_force,
-                    signing_context,
-                    tick_size,
-                    tick_decimals,
-                    fee_context,
-                })
-                .await
-            {
-                Ok(submission) => submission,
+            let plan = if needs_fee_adjustment {
+                submitter
+                    .prepare_market_buy(
+                        &token_id,
+                        amount.as_decimal(),
+                        fee_rate,
+                        fee_exponent,
+                        signature_type,
+                        &collateral_locks,
+                    )
+                    .await
+            } else {
+                submitter
+                    .prepare_market_sell(&token_id, amount.as_decimal())
+                    .await
+            };
+
+            let plan = match plan {
+                Ok(plan) => plan,
                 Err(e) => {
                     let detail = e
                         .downcast_ref::<InvalidMarketPriceError>()
                         .map_or_else(|| e.to_string(), ToString::to_string);
-                    let detail = sanitize_error_text(&detail);
-                    emitter.emit_order_denied(
-                        &order,
-                        &OrderDeniedReason::ValidationFailed { detail }.to_string(),
-                    );
+                    deny_market_order(detail);
+                    return Ok(());
+                }
+            };
+
+            let submission = match submitter.sign_market_order_plan(
+                &token_id,
+                side,
+                time_in_force,
+                signing_context,
+                &plan,
+            ) {
+                Ok(submission) => submission,
+                Err(e) => {
+                    deny_market_order(e.to_string());
                     return Ok(());
                 }
             };
@@ -448,18 +445,10 @@ impl PolymarketExecutionClient {
             return Ok(());
         }
 
-        match order.order_type() {
-            OrderType::Limit => self.submit_limit_order(order),
-            OrderType::Market => self.submit_market_order(order),
-            _ => {
-                self.emitter.emit_order_denied(
-                    &order,
-                    &OrderDeniedReason::UnsupportedOrderType {
-                        order_type: order.order_type(),
-                    }
-                    .to_string(),
-                );
-            }
+        match self.order_type_or_deny(&order) {
+            Some(OrderType::Market) => self.submit_market_order(order),
+            Some(_) => self.submit_limit_order(order),
+            None => {}
         }
         Ok(())
     }
@@ -487,19 +476,13 @@ impl PolymarketExecutionClient {
                 continue;
             }
 
-            match order.order_type() {
-                OrderType::Limit => {}
-                OrderType::Market => {
+            match self.order_type_or_deny(&order) {
+                Some(OrderType::Market) => {
                     self.submit_market_order(order);
                     continue;
                 }
-                other => {
-                    self.emitter.emit_order_denied(
-                        &order,
-                        &OrderDeniedReason::UnsupportedOrderType { order_type: other }.to_string(),
-                    );
-                    continue;
-                }
+                Some(_) => {}
+                None => continue,
             }
 
             if let Err(reason) = PolymarketOrderBuilder::validate_limit_order(&order) {
@@ -724,6 +707,17 @@ impl PolymarketExecutionClient {
 
             Ok(())
         });
+    }
+
+    fn order_type_or_deny(&self, order: &OrderAny) -> Option<OrderType> {
+        let order_type = order.order_type();
+        if POLYMARKET_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+            return Some(order_type);
+        }
+
+        let reason = OrderDeniedReason::UnsupportedOrderType { order_type };
+        self.emitter.emit_order_denied(order, &reason.to_string());
+        None
     }
 
     fn prepare_limit_order_request(
@@ -1859,7 +1853,7 @@ mod tests {
         assert_eq!(
             reason.as_deref(),
             Some(
-                "Polymarket replacement amount 4.97798 shares is below the market minimum order size 5"
+                "Polymarket replacement amount 4.97797 shares is below the market minimum order size 5"
             )
         );
     }

@@ -85,6 +85,7 @@ class GeneralDataActor(DataActor):
         On start.
         """
         cls = type(self)
+
         if cls.write_on_start:
             self.cache.add(cls.key, cls.token)
         else:
@@ -166,12 +167,11 @@ def _build_cache_node(
         .with_load_state(load_state)
         .with_save_state(save_state)
         .with_reconciliation(reconciliation=False)
-        .with_timeout_connection(0)
-        .with_timeout_reconciliation(0)
-        .with_timeout_portfolio(0)
+        .with_timeout_connection_secs(0)
+        .with_timeout_reconciliation_secs(0)
+        .with_timeout_portfolio_secs(0)
         .with_timeout_disconnection_secs(0)
         .with_delay_post_stop_secs(0)
-        .with_delay_shutdown_secs(0)
         .build()
     )
 
@@ -256,6 +256,7 @@ def test_redis_cache_backing_round_trips_actor_and_strategy_state() -> None:
     strategy_saved = {"strategy-token": token}
     StateRoundTripActor.set_saved_state(actor_saved)
     StateRoundTripStrategy.set_saved_state(strategy_saved)
+
     actor_config = ImportableActorConfig(
         actor_path="tests.integration.test_live_node_cache:StateRoundTripActor",
         config_path="nautilus_trader.common:DataActorConfig",

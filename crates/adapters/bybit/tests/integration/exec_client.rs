@@ -19,22 +19,14 @@
 //! order submission, cancellation, and event handling.
 
 use std::{
-    cell::RefCell, collections::VecDeque, net::SocketAddr, rc::Rc, sync::atomic::Ordering,
+    cell::RefCell,
+    collections::VecDeque,
+    net::SocketAddr,
+    rc::Rc,
+    sync::{Arc, LazyLock, atomic::Ordering},
     time::Duration,
 };
 
-use nautilus_bybit::{
-    common::{
-        consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
-        enums::{
-            BybitEnvironment, BybitMarginMode, BybitOrderSmpType, BybitPositionMode,
-            BybitProductType,
-        },
-    },
-    config::BybitExecutionClientConfig,
-    execution::BybitExecutionClient,
-    http::{client::BybitHttpClient, error::BybitCancelOrderError},
-};
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
@@ -44,16 +36,17 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ExecutionReport,
             GenerateFillReports, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            ModifyOrder, SubmitOrder,
+            ModifyOrder, QueryAccount, SubmitOrder,
         },
         system::SocketState,
     },
     testing::wait_until_async,
 };
-use nautilus_core::{UUID4, UnixNanos, params::Params};
+use nautilus_core::{UUID4, UnixNanos, params::Params, time::AtomicTime};
 use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
+    data::CustomData,
     enums::{
         AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
         TrailingOffsetType, TriggerType,
@@ -75,11 +68,25 @@ use nautilus_model::{
     reports::FillReport,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
+
+use crate::{
+    common::{
+        consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
+        enums::{
+            BybitEnvironment, BybitMarginMode, BybitOrderSmpType, BybitPositionMode,
+            BybitProductType,
+        },
+    },
+    config::BybitExecutionClientConfig,
+    data_types::{BybitMarginBorrowResult, BybitMarginRepayResult, BybitMarginStatusResult},
+    execution::BybitExecutionClient,
+    http::{client::BybitHttpClient, error::BybitCancelOrderError},
+};
 
 #[path = "../../../../network/tests/integration/common/client_logging.rs"]
 #[allow(dead_code, reason = "these tests reuse only the shared log capture")]
@@ -317,6 +324,72 @@ async fn test_exec_client_bulk_position_coverage_by_product_type(
         client.provides_bulk_position_coverage(InstrumentId::from(instrument_id)),
         expected
     );
+}
+
+#[rstest]
+#[case::excluded(
+    true,
+    log::Level::Debug,
+    "Skipping out-of-scope fill report for UNLOADEDUSDT-LINEAR.BYBIT"
+)]
+#[case::missing(
+    false,
+    log::Level::Warn,
+    "Instrument UNLOADEDUSDT-LINEAR.BYBIT missing from reconciliation cache, history is incomplete"
+)]
+#[tokio::test]
+async fn test_reconciliation_instrument_miss_log_level(
+    #[case] scoped: bool,
+    #[case] level: log::Level,
+    #[case] message: &str,
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    if scoped {
+        config.load_ids = Some(vec![InstrumentId::from("ETHUSDT-LINEAR.BYBIT")]);
+    }
+
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    let mut response = load_test_data("http_get_executions.json");
+    response["result"]["nextPageCursor"] = json!("");
+    response["result"]["list"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    response["result"]["list"][0]["symbol"] = json!("UNLOADEDUSDT");
+    *state.execution_response.lock().await = Some(response);
+
+    let command = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let result = client.generate_fill_reports(command).await;
+
+    if scoped {
+        assert_eq!(result.unwrap(), vec![]);
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "in-scope historical instruments missing from reconciliation cache"
+        );
+    }
+
+    let relevant: Vec<_> = client_logging::messages()
+        .into_iter()
+        .filter(|(_, text)| text == message)
+        .collect();
+    assert_eq!(relevant, vec![(level, message.to_string())]);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -626,15 +699,7 @@ async fn test_exec_client_connect_disconnect(
     );
     drop(subs);
 
-    if use_ws_execution_fast {
-        wait_until_async(
-            || async { state.fee_rate_requests.load(Ordering::Relaxed) == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-    } else {
-        assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 0);
-    }
+    assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
@@ -643,6 +708,204 @@ async fn test_exec_client_connect_disconnect(
             .iter()
             .all(|endpoint| registry.handle(*BYBIT_CLIENT_ID, *endpoint).is_none())
     );
+}
+
+#[rstest]
+#[case::venue_error(false)]
+#[case::timeout(true)]
+#[tokio::test]
+async fn test_connect_awaits_concurrent_fee_requests_and_tolerates_category_failure(
+    #[case] stall_spot: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let http = client.http_client.clone();
+    let spot_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *state.spot_fee_rate_gate.lock().await = Some(spot_gate.clone());
+    let mut fees = load_test_data("http_get_fee_rate.json");
+    fees["result"]["list"][0]["makerFeeRate"] = json!("-0.0001");
+    let denied = json!({"retCode":10005, "retMsg":"Permission denied", "result":{}});
+    state.fee_rate_responses.lock().await.extend([
+        (
+            "spot".to_string(),
+            if stall_spot { fees.clone() } else { denied },
+        ),
+        ("linear".to_string(), fees),
+    ]);
+
+    {
+        let mut connect = std::pin::pin!(client.connect());
+        tokio::select! {
+            result = &mut connect => panic!("Connection completed while spot fee request was pending: {result:?}"),
+            () = wait_until_async(
+                || async {
+                    state.fee_rate_requests.load(Ordering::Relaxed) == 2
+                        && http.has_maker_rebate(BybitProductType::Linear, "BTCUSDT")
+                },
+                Duration::from_secs(5),
+            ) => {}
+        }
+
+        if stall_spot {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+        } else {
+            spot_gate.add_permits(1);
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), connect)
+            .await
+            .expect("fee lookup held startup past its deadline")
+            .unwrap();
+    }
+
+    assert!(client.is_connected());
+    assert!(
+        client
+            .http_client
+            .has_maker_rebate(BybitProductType::Linear, "BTCUSDT")
+    );
+    assert!(
+        !client
+            .http_client
+            .has_maker_rebate(BybitProductType::Spot, "BTCUSDT")
+    );
+
+    if stall_spot {
+        spot_gate.add_permits(1);
+        wait_until_async(
+            || async { http.has_maker_rebate(BybitProductType::Spot, "BTCUSDT") },
+            Duration::from_secs(3),
+        )
+        .await;
+    }
+
+    assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 2);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_fast_connect_rejects_missing_fees_while_sibling_lookup_is_pending() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    config.use_ws_execution_fast = true;
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    *state.spot_fee_rate_gate.lock().await = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    state.fee_rate_responses.lock().await.insert(
+        "linear".to_string(),
+        json!({"retCode":10005, "retMsg":"Permission denied", "result":{}}),
+    );
+
+    let error = tokio::time::timeout(Duration::from_secs(3), client.connect())
+        .await
+        .expect("failed fast fee lookup waited for stalled spot response")
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .starts_with("failed to request Linear execution fee rates: "),
+        "{error}"
+    );
+    assert!(!client.is_connected());
+}
+
+#[rstest]
+#[case::stop(ExecutionClient::stop)]
+#[case::reset(ExecutionClient::reset)]
+#[case::dispose(ExecutionClient::dispose)]
+#[tokio::test]
+async fn test_exec_client_shutdown_after_direct_connect(
+    #[case] shutdown: fn(&mut BybitExecutionClient) -> anyhow::Result<()>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+
+    shutdown(&mut client).unwrap();
+    shutdown(&mut client).unwrap();
+
+    assert!(!client.is_connected());
+    assert!(!client.pending_tasks.is_open());
+    assert!(!client.session_tasks.is_open());
+    assert!(!client.ws_private.is_active());
+    assert!(!client.ws_trade.is_active());
+    client.disconnect().await.unwrap();
+    wait_until_async(
+        || async { *state.ws_connection_count.lock().await == 0 },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_exec_client_restart_reloads_instruments() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    state.instruments_empty.store(true, Ordering::Relaxed);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    assert!(client.http_client.instruments_cache.is_empty());
+
+    client.stop().unwrap();
+    client.disconnect().await.unwrap();
+    state.instruments_empty.store(false, Ordering::Relaxed);
+    let execution = load_test_data("ws_account_execution.json");
+    *state.subscription_execution.lock().await = Some(execution);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let fill = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.recv().await.unwrap() {
+                break fill;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let instruments = client.http_client.instruments_cache.load();
+    let mut symbols: Vec<_> = instruments.keys().map(Ustr::as_str).collect();
+    symbols.sort_unstable();
+    assert_eq!(
+        state
+            .private_connections_at_instrument_request
+            .lock()
+            .await
+            .as_slice(),
+        [0, 0, 1, 1]
+    );
+    assert_eq!(
+        fill.instrument_id,
+        InstrumentId::from("BTCUSDT-LINEAR.BYBIT")
+    );
+    assert_eq!(
+        fill.trade_id,
+        TradeId::from("0ab1bdf7-4219-438b-b30a-32ec863018f7")
+    );
+    assert_eq!(
+        symbols,
+        [
+            "BTCUSDT-LINEAR",
+            "BTCUSDT-SPOT",
+            "ETHUSDT-LINEAR",
+            "ETHUSDT-SPOT",
+            "SOLUSDT-LINEAR"
+        ]
+    );
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -1005,7 +1268,7 @@ async fn test_exec_client_demo_mode_skips_trade_ws() {
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     };
 
@@ -1203,7 +1466,8 @@ async fn test_exec_client_submit_order_sends_configured_smp_type(
 
 #[rstest]
 #[tokio::test]
-async fn test_exec_client_trade_rate_limit_emits_order_rejected() {
+async fn test_exec_client_trade_rate_limit_emits_no_terminal_rejection() {
+    let _capture = client_logging::capture_logs().await;
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
@@ -1276,20 +1540,40 @@ async fn test_exec_client_trade_rate_limit_emits_order_rejected() {
         "Expected OrderSubmitted for {client_order_id}, was {submitted:?}",
     );
     wait_until_async(
-        || async { state.trade_order_requests.load(Ordering::Relaxed) == 1 },
+        || async {
+            client_logging::messages().iter().any(|(_, message)| {
+                message.contains("Ambiguous order response failure") && message.contains("10006")
+            })
+        },
         Duration::from_secs(5),
     )
     .await;
+
+    assert_eq!(state.trade_order_requests.load(Ordering::Relaxed), 1);
     assert!(state.trade_order_req_id_present.load(Ordering::Relaxed));
-    let rejected = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timed out waiting for OrderRejected")
-        .expect("channel closed");
-    let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = rejected else {
-        panic!("Expected OrderRejected, was {rejected:?}");
-    };
-    assert_eq!(event.client_order_id, client_order_id);
-    assert_eq!(event.reason.to_string(), "Too many visits.");
+
+    let reject_window = tokio::time::sleep(Duration::from_millis(200));
+    tokio::pin!(reject_window);
+
+    loop {
+        tokio::select! {
+            () = &mut reject_window => break,
+            event = rx.recv() => {
+                let event = event.expect("channel closed");
+                assert!(
+                    !matches!(
+                        event,
+                        ExecutionEvent::Order(
+                            OrderEventAny::Rejected(_)
+                                | OrderEventAny::CancelRejected(_)
+                                | OrderEventAny::ModifyRejected(_)
+                        )
+                    ),
+                    "Rate-limit response must not emit a terminal rejection: {event:?}",
+                );
+            }
+        }
+    }
 
     client.disconnect().await.unwrap();
 }
@@ -1336,6 +1620,439 @@ async fn test_query_account_does_not_block_within_runtime() {
         "Expected ExecutionEvent::Account, was {event:?}"
     );
 
+    client.disconnect().await.unwrap();
+}
+
+fn margin_query_account(params: Params) -> QueryAccount {
+    QueryAccount::new(
+        TraderId::from("TESTER-001"),
+        Some(*BYBIT_CLIENT_ID),
+        AccountId::from("BYBIT-001"),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+        None, // correlation_id
+    )
+}
+
+fn margin_params(entries: &[(&str, Value)]) -> Params {
+    Params::new(
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect(),
+    )
+}
+
+fn as_margin_data(event: &ExecutionEvent) -> &CustomData {
+    let ExecutionEvent::Data(data) = event else {
+        panic!("Expected ExecutionEvent::Data, was {event:?}");
+    };
+
+    data
+}
+
+async fn start_connected_client() -> (
+    BybitExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    TestServerState,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    client.connect().await.unwrap();
+    client.start().unwrap();
+    wait_until_async(|| async { client.is_connected() }, Duration::from_secs(10)).await;
+
+    (client, rx, state)
+}
+
+#[rstest]
+#[case::string_amount(json!("1.500"), "1.500")]
+#[case::number_amount(json!(1500), "1500")]
+#[tokio::test]
+async fn test_query_account_borrow_action_borrows_and_publishes_result(
+    #[case] amount: Value,
+    #[case] expected_qty: &str,
+) {
+    let (mut client, mut rx, state) = start_connected_client().await;
+
+    // Drain connection events (account state, subscriptions)
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let params = margin_params(&[
+        ("action", json!("BORROW")),
+        ("coin", json!("ETH")),
+        ("amount", amount),
+    ]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for borrow result")
+        .expect("channel closed");
+
+    let data = as_margin_data(&event);
+    assert_eq!(data.data_type.topic(), "BybitMarginBorrowResult");
+    let result = data
+        .data
+        .as_any()
+        .downcast_ref::<BybitMarginBorrowResult>()
+        .expect("borrow result payload");
+    assert_eq!(result.coin, "ETH");
+    assert_eq!(result.amount, expected_qty);
+    assert!(result.success, "borrow failed: {}", result.message);
+    assert_eq!(result.message, "");
+
+    let bodies = state.borrow_bodies.lock().await;
+    assert_eq!(bodies.len(), 1, "expected exactly one borrow request");
+    assert_eq!(bodies[0]["coin"], json!("ETH"));
+    assert_eq!(bodies[0]["amount"], json!(expected_qty));
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_account_borrow_action_without_amount_publishes_failed_result() {
+    let (mut client, mut rx, state) = start_connected_client().await;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let params = margin_params(&[("action", json!("BORROW")), ("coin", json!("ETH"))]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for borrow result")
+        .expect("channel closed");
+
+    let data = as_margin_data(&event);
+    let result = data
+        .data
+        .as_any()
+        .downcast_ref::<BybitMarginBorrowResult>()
+        .expect("borrow result payload");
+    assert_eq!(result.coin, "ETH");
+    assert!(!result.success);
+    assert!(
+        result.message.contains("'amount'"),
+        "was: {}",
+        result.message
+    );
+
+    assert!(
+        state.borrow_bodies.lock().await.is_empty(),
+        "a borrow without an amount must not reach the venue",
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::zero(json!(0))]
+#[case::negative(json!("-5"))]
+#[case::not_a_number(json!("abc"))]
+#[case::not_a_numeric_type(json!(true))]
+#[tokio::test]
+async fn test_query_account_borrow_action_rejects_invalid_amount(#[case] amount: Value) {
+    let (mut client, mut rx, state) = start_connected_client().await;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let params = margin_params(&[
+        ("action", json!("BORROW")),
+        ("coin", json!("ETH")),
+        ("amount", amount),
+    ]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for borrow result")
+        .expect("channel closed");
+
+    let data = as_margin_data(&event);
+    let result = data
+        .data
+        .as_any()
+        .downcast_ref::<BybitMarginBorrowResult>()
+        .expect("borrow result payload");
+    assert_eq!(result.coin, "ETH");
+    assert!(!result.success);
+    assert!(
+        result.message.contains("'amount'"),
+        "was: {}",
+        result.message
+    );
+
+    assert!(
+        state.borrow_bodies.lock().await.is_empty(),
+        "a borrow with an invalid amount must not reach the venue",
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_account_borrow_action_without_coin_publishes_no_result() {
+    let (mut client, mut rx, state) = start_connected_client().await;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let params = margin_params(&[("action", json!("BORROW")), ("amount", json!("1.5"))]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let received = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(
+        received.is_err(),
+        "a borrow without a coin must not publish a result, was {received:?}",
+    );
+
+    assert!(
+        state.borrow_bodies.lock().await.is_empty(),
+        "a borrow without a coin must not reach the venue",
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::explicit_amount_su(Some("0.500"), json!("0.500"), "SU")]
+#[case::repay_all_processing(None, Value::Null, "P")]
+#[tokio::test]
+async fn test_query_account_repay_action_uses_no_convert_repay(
+    #[case] amount: Option<&str>,
+    #[case] expected_body_amount: Value,
+    #[case] result_status: &'static str,
+) {
+    static CLOCK: LazyLock<AtomicTime> =
+        LazyLock::new(|| AtomicTime::new(false, UnixNanos::new(1_704_067_200_000_000_000)));
+    let (mut client, mut rx, state) = start_connected_client().await;
+
+    // Keep repayment outside the hourly blackout without waiting for wall-clock time
+    client.clock = &CLOCK;
+
+    *state.no_convert_result_status.lock().await = result_status;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let mut entries = vec![("action", json!("REPAY")), ("coin", json!("ETH"))];
+    if let Some(amount) = amount {
+        entries.push(("amount", json!(amount)));
+    }
+
+    let params = margin_params(&entries);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for repay result")
+        .expect("channel closed");
+
+    let data = as_margin_data(&event);
+    assert_eq!(data.data_type.topic(), "BybitMarginRepayResult");
+    let result = data
+        .data
+        .as_any()
+        .downcast_ref::<BybitMarginRepayResult>()
+        .expect("repay result payload");
+    assert_eq!(result.coin, "ETH");
+    assert!(result.success, "repay failed: {}", result.message);
+    assert_eq!(result.result_status, result_status);
+    assert_eq!(result.amount.as_deref(), amount);
+    assert_eq!(result.message, "");
+    assert_eq!(result.ts_event, CLOCK.get_time_ns());
+    assert_eq!(result.ts_init, CLOCK.get_time_ns());
+
+    let bodies = state.no_convert_repay_bodies.lock().await;
+    assert_eq!(bodies.len(), 1, "expected exactly one no-convert repay");
+    assert_eq!(bodies[0]["coin"], json!("ETH"));
+    assert_eq!(bodies[0]["amount"], expected_body_amount);
+    drop(bodies);
+
+    assert_eq!(
+        state.repay_requests.load(Ordering::Relaxed),
+        0,
+        "manual repay must not use the converting repay endpoint",
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_account_get_borrow_amount_publishes_status_result() {
+    let (mut client, mut rx, _state) = start_connected_client().await;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    // The wallet balance fixture carries spotBorrow=0.06142 for ETH.
+    let params = margin_params(&[
+        ("action", json!("GET_BORROW_AMOUNT")),
+        ("coin", json!("ETH")),
+    ]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for borrow amount result")
+        .expect("channel closed");
+
+    let data = as_margin_data(&event);
+    assert_eq!(data.data_type.topic(), "BybitMarginStatusResult");
+    let result = data
+        .data
+        .as_any()
+        .downcast_ref::<BybitMarginStatusResult>()
+        .expect("status result payload");
+    assert_eq!(result.coin, "ETH");
+    assert_eq!(result.borrow_amount, "0.06142");
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_account_unknown_action_refreshes_account_state() {
+    let (mut client, mut rx, _addr) = start_connected_client().await;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let params = margin_params(&[("action", json!("LEND")), ("coin", json!("ETH"))]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for account state")
+        .expect("channel closed");
+
+    assert!(
+        matches!(event, ExecutionEvent::Account(_)),
+        "Expected ExecutionEvent::Account, was {event:?}",
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_submit_order_list_correlates_rejection_in_split_rebate_batch() {
+    use nautilus_common::messages::execution::SubmitOrderList;
+    use nautilus_model::orders::OrderList;
+
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    let mut fees = load_test_data("http_get_fee_rate.json");
+    fees["result"]["list"][0]["makerFeeRate"] = json!("-0.0001");
+    state
+        .fee_rate_responses
+        .lock()
+        .await
+        .insert("linear".to_string(), fees);
+    state.create_batch_results.lock().await.extend([
+        json!([{"code":0,"msg":"OK"}]),
+        json!([{"code":0,"msg":"OK"},{"code":110_017,"msg":"Reduce-only rule not satisfied"}]),
+    ]);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    client.start().unwrap();
+    let instrument = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let ids = ["limit", "market-first", "market-rejected"].map(ClientOrderId::from);
+    let strategy = StrategyId::from("S-001");
+    let mut inits = Vec::new();
+
+    for (id, order_type) in
+        ids.into_iter()
+            .zip([OrderType::Limit, OrderType::Market, OrderType::Market])
+    {
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .strategy_id(strategy)
+            .quantity(Quantity::from("0.01"))
+            .side(OrderSide::Buy);
+
+        if order_type == OrderType::Limit {
+            builder.price(Price::from("50000"));
+        }
+
+        let order = builder.build();
+        inits.push(order.init_event().clone());
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
+            .unwrap();
+    }
+
+    let list = OrderList::new(
+        OrderListId::from("split-fees"),
+        instrument,
+        strategy,
+        ids.to_vec(),
+        UnixNanos::default(),
+    );
+
+    client
+        .submit_order_list(SubmitOrderList::new(
+            TraderId::from("TESTER-001"),
+            Some(*BYBIT_CLIENT_ID),
+            strategy,
+            list,
+            inits,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let rejection = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = rx.recv().await.unwrap()
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(rejection.client_order_id, ids[2]);
+    assert_eq!(rejection.reason.as_str(), "Reduce-only rule not satisfied");
+    let payloads = state.trade_order_payloads.lock().await;
+    assert_eq!(payloads.len(), 2);
+    assert!(payloads[0]["header"].get("Referer").is_none());
+    assert_eq!(payloads[1]["header"]["Referer"], "Qy000878");
+    drop(payloads);
+    assert!(client.dispatch_state.order_identities.contains_key(&ids[0]));
+    assert!(client.dispatch_state.order_identities.contains_key(&ids[1]));
+    assert!(!client.dispatch_state.order_identities.contains_key(&ids[2]));
     client.disconnect().await.unwrap();
 }
 
@@ -1387,7 +2104,7 @@ async fn test_exec_client_submit_order_list_demo() {
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     };
 
@@ -1808,6 +2525,7 @@ async fn test_exec_client_demo_cancel_filled_confirmation_emits_no_event() {
 
 #[rstest]
 #[tokio::test]
+#[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
 async fn test_exec_client_demo_batch_cancel_failure_preserves_owning_strategies() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_demo_execution_client(addr);
@@ -2328,6 +3046,7 @@ async fn test_exec_client_batch_modify_orders_payload(#[values(true, false)] dem
 
 #[rstest]
 #[tokio::test]
+#[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
 async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -2964,7 +3683,7 @@ async fn test_exec_client_submit_order_list_denies_all_on_invalid_leg() {
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     };
 
@@ -3942,6 +4661,57 @@ async fn test_exec_client_submit_order_list_denies_closed_leg() {
     assert!(
         sibling.contains("ORDER_LIST_DENIED"),
         "sibling reason was: {sibling}"
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::boolean(json!(true), "was not a string or number")]
+#[case::null(json!(null), "was not a string or number")]
+#[case::zero(json!(0), "was not a positive value")]
+#[case::not_a_number(json!("abc"), "invalid 'amount'")]
+#[tokio::test]
+async fn test_query_account_repay_action_rejects_invalid_amount(
+    #[case] amount: Value,
+    #[case] expected_message: &str,
+) {
+    let (mut client, mut rx, state) = start_connected_client().await;
+
+    while tokio::time::timeout(Duration::from_millis(200), rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let params = margin_params(&[
+        ("action", json!("REPAY")),
+        ("coin", json!("ETH")),
+        ("amount", amount),
+    ]);
+    client.query_account(margin_query_account(params)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for repay result")
+        .expect("channel closed");
+
+    let data = as_margin_data(&event);
+    let result = data
+        .data
+        .as_any()
+        .downcast_ref::<BybitMarginRepayResult>()
+        .expect("repay result payload");
+    assert_eq!(result.coin, "ETH");
+    assert!(!result.success);
+    assert!(
+        result.message.contains(expected_message),
+        "was: {}",
+        result.message
+    );
+
+    assert!(
+        state.no_convert_repay_bodies.lock().await.is_empty(),
+        "a repay with an invalid amount must not reach the venue or repay all",
     );
 
     client.disconnect().await.unwrap();

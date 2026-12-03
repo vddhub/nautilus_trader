@@ -61,9 +61,9 @@ jobs:
       run-tests: ${{ steps.plan.outputs.run_tests }}
       run-rust-tests: ${{ steps.plan.outputs.run_rust_tests }}
       github-changed: ${{ steps.plan.outputs.github_changed }}
+      rust-nightly-changed: ${{ steps.plan.outputs.rust_nightly_changed }}
       untrusted_pr: ${{ steps.policy.outputs.untrusted_pr }}
       publish_r2: ${{ steps.wheel-publication.outputs.publish_r2 }}
-      publish_development: ${{ steps.wheel-publication.outputs.publish_development }}
       publish_environment: ${{ steps.wheel-publication.outputs.publish_environment }}
       wheel_matrix: ${{ steps.wheel-publication.outputs.wheel_matrix }}
       wheel_version: ${{ steps.wheel-publication.outputs.wheel_version }}
@@ -160,7 +160,7 @@ jobs:
 
       - name: Set up Python environment
         # https://github.com/actions/setup-python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
 
@@ -170,15 +170,17 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ steps.uv-version.outputs.uv_version }}
           enable-cache: false
 
       - name: Install ripgrep
         run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          fi
 
       - name: Check GitHub Action pins
         # One network round trip per pinned reference, so only when they changed
@@ -195,7 +197,7 @@ jobs:
 
       - name: Set up Rust toolchain
         # https://github.com/actions-rust-lang/setup-rust-toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: ${{ env.TOOLCHAIN }}
           components: clippy
@@ -203,6 +205,13 @@ jobs:
           override: true
           rustflags: -D warnings
           build-warnings: ""
+
+      - name: Check docs.rs nightly compatibility
+        if: needs.plan.outputs.rust-nightly-changed == 'true'
+        run: |
+          toolchain="$(bash scripts/tool-version.sh nightly)"
+          rustup toolchain install "$toolchain" --profile minimal
+          bash scripts/ci/check-nightly-toolchain.bash docsrs "$toolchain"
 
       - name: Check jiff features
         run: make check-jiff-features
@@ -283,7 +292,7 @@ jobs:
 
       - name: Install lychee
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
         with:
           tool: lychee@${{ env.LYCHEE_VERSION }}
         env:
@@ -297,7 +306,7 @@ jobs:
 
       - name: Install cargo-machete
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
         with:
           tool: cargo-machete@${{ env.CARGO_MACHETE_VERSION }}
 
@@ -427,6 +436,18 @@ jobs:
           POSTGRES_PASSWORD: pass
           POSTGRES_DATABASE: nautilus
 
+      - name: Check generated file drift
+        if: env.PYTHON_VERSION == '3.13'
+        env:
+          TARGET_DIR: >-
+            ${{ github.event_name == 'pull_request'
+            && needs.plan.outputs.untrusted_pr != 'false'
+            && format('{0}/target/py-stubs', github.workspace)
+            || '/home/runner/.cache/cargo-target/py-stubs' }}
+        run: |
+          make py-stubs
+          bash scripts/ci/check-generated-drift.bash
+
       - name: Update version in pyproject.toml
         if: ${{ github.ref != 'refs/heads/master' }}
         working-directory: ${{ env.PACKAGE_DIR }}
@@ -441,6 +462,7 @@ jobs:
       - name: Build wheel
         working-directory: ${{ env.PACKAGE_DIR }}
         run: |
+          bash ../scripts/package-version.sh --check > /dev/null
           MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
           uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
             maturin build --locked --profile "$MATURIN_PROFILE" --out ../dist
@@ -448,18 +470,6 @@ jobs:
       - name: Run Python tests
         working-directory: ${{ env.PACKAGE_DIR }}
         run: bash ../scripts/ci/test-wheel.bash
-
-      - name: Check generated file drift
-        if: env.PYTHON_VERSION == '3.13'
-        env:
-          TARGET_DIR: >-
-            ${{ github.event_name == 'pull_request'
-            && needs.plan.outputs.untrusted_pr != 'false'
-            && format('{0}/target/py-stubs', github.workspace)
-            || '/home/runner/.cache/cargo-target/py-stubs' }}
-        run: |
-          make py-stubs
-          bash scripts/ci/check-generated-drift.bash
 
       - name: Upload wheel artifact
         uses: $/.github/actions/upload-artifact-wheel
@@ -657,9 +667,12 @@ jobs:
         run: bash scripts/ci/report-disk-space.bash "before Rust tests"
 
       - name: Run Rust tests
-        run: >-
-          make cargo-test NEXTEST_PROFILE=ci
-          EXTRA_FEATURES="hypersync,nautilus-common/sbe,nautilus-infrastructure/postgres"
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == "self-hosted" ]]; then
+            export NEXTEST_TEST_THREADS=8
+          fi
+          make cargo-test NEXTEST_PROFILE=ci \
+            EXTRA_FEATURES="hypersync,nautilus-common/sbe,nautilus-infrastructure/postgres"
 
       - name: Report disk space after Rust tests
         if: always()
@@ -681,12 +694,11 @@ jobs:
           - "3.13"
           - "3.14"
           - "3.15"
-    runs-on: depot-ubuntu-22.04-arm-8
+    runs-on: depot-ubuntu-22.04-arm-16
     defaults:
       run:
         shell: bash
     env:
-      BUILD_MODE: release
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/build-linux-arm
     steps:
@@ -697,6 +709,7 @@ jobs:
           allowed-endpoints: >-
             ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
             ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            cache.depot.dev:443
 
       - name: Checkout repository
         # https://github.com/actions/checkout
@@ -705,8 +718,7 @@ jobs:
           persist-credentials: false
 
       - name: Common setup
-        # Depot Windows/ARM runners need ./ until they support runner >=2.336.0
-        uses: ./.github/actions/common-setup # zizmor: ignore[self-repository]
+        uses: $/.github/actions/common-setup
         with:
           python-version: ${{ matrix.python-version }}
           free-disk-space: "true"
@@ -724,6 +736,7 @@ jobs:
       - name: Build wheel
         working-directory: ${{ env.PACKAGE_DIR }}
         run: |
+          bash ../scripts/package-version.sh --check > /dev/null
           MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
           uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
             maturin build --locked --release --out ../dist
@@ -733,8 +746,7 @@ jobs:
         run: bash ../scripts/ci/test-wheel.bash
 
       - name: Upload wheel artifact
-        # Depot Windows/ARM runners need ./ until they support runner >=2.336.0
-        uses: ./.github/actions/upload-artifact-wheel # zizmor: ignore[self-repository]
+        uses: $/.github/actions/upload-artifact-wheel
         with:
           retention-days: ${{ github.ref_name == 'master' && '7' || '1' }}
 
@@ -753,12 +765,11 @@ jobs:
           - "3.13"
           - "3.14"
           - "3.15"
-    runs-on: macos-latest
+    runs-on: ${{ github.ref_name == 'master' && 'depot-macos-26' || 'macos-latest' }}
     defaults:
       run:
         shell: bash
     env:
-      BUILD_MODE: release
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/build-macos
     steps:
@@ -769,12 +780,17 @@ jobs:
           allowed-endpoints: >-
             ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
             ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            ${{ github.ref_name == 'master' && 'cache.depot.dev:443' || '' }}
 
       - name: Checkout repository
         # https://github.com/actions/checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Use ThinLTO for nightly wheels
+        if: github.ref_name == 'nightly'
+        run: echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
 
       - name: Common setup
         uses: $/.github/actions/common-setup
@@ -799,6 +815,7 @@ jobs:
       - name: Build wheel
         working-directory: ${{ env.PACKAGE_DIR }}
         run: |
+          bash ../scripts/package-version.sh --check > /dev/null
           MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
           uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
             maturin build --locked --release --out ../dist
@@ -832,7 +849,6 @@ jobs:
       run:
         shell: bash
     env:
-      BUILD_MODE: release
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/build-windows
     steps:
@@ -846,8 +862,7 @@ jobs:
           persist-credentials: false
 
       - name: Common setup
-        # Depot Windows/ARM runners need ./ until they support runner >=2.336.0
-        uses: ./.github/actions/common-setup # zizmor: ignore[self-repository]
+        uses: $/.github/actions/common-setup
         with:
           python-version: ${{ matrix.python-version }}
           free-disk-space: "true"
@@ -868,6 +883,7 @@ jobs:
       - name: Build wheel
         working-directory: ${{ env.PACKAGE_DIR }}
         run: |
+          bash ../scripts/package-version.sh --check > /dev/null
           MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
           uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
             maturin build --locked --release --out ../dist
@@ -877,8 +893,7 @@ jobs:
         run: bash ../scripts/ci/test-wheel.bash
 
       - name: Upload wheel artifact
-        # Depot Windows/ARM runners need ./ until they support runner >=2.336.0
-        uses: ./.github/actions/upload-artifact-wheel # zizmor: ignore[self-repository]
+        uses: $/.github/actions/upload-artifact-wheel
         with:
           retention-days: ${{ github.ref_name == 'master' && '7' || '1' }}
 
@@ -1034,7 +1049,7 @@ jobs:
 
       - name: Set up Python
         # https://github.com/actions/setup-python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -1044,7 +1059,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ steps.uv-version.outputs.uv_version }}
           prune-cache: true
@@ -1082,6 +1097,7 @@ jobs:
   cargo-deny:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
+    environment: release
     steps:
       # https://github.com/step-security/harden-runner
       - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -1097,17 +1113,29 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check security gate override
+        id: override
+        env:
+          SECURITY_GATE_OVERRIDE: ${{ vars.SECURITY_GATE_OVERRIDE }}
+        run: bash scripts/ci/check-security-gate-override.bash
+
       - name: Install cargo-deny
         uses: $/.github/actions/cargo-tool-install
         with:
           tool-name: cargo-deny
 
       - name: Run cargo-deny (advisories, licenses, sources, bans)
+        env:
+          OVERRIDE_ACTIVE: ${{ steps.override.outputs.override_active }}
         run: |
-          cargo deny --all-features check advisories licenses sources bans
+          checks=(licenses sources bans)
+          if [[ "$OVERRIDE_ACTIVE" != 'true' ]]; then
+            checks=(advisories "${checks[@]}")
+          fi
+          cargo deny --all-features check "${checks[@]}"
           cargo deny --manifest-path crates/adapters/lighter/fuzz/pornin/Cargo.toml \
             --config .cargo/deny-fuzz.toml --locked --all-features check \
-            advisories licenses sources bans
+            "${checks[@]}"
 
   cargo-vet:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -1134,7 +1162,7 @@ jobs:
 
       - name: Set up Python environment
         # https://github.com/actions/setup-python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
 
@@ -1175,10 +1203,7 @@ jobs:
           build-type: "test"
           free-disk-space: "true"
           uv-cache-enabled: "false"
-          prek-cache-enabled: "false"
-          capnp-cache-enabled: "false"
           rust-cache-enabled: "false"
-          rust-cache-save-if: "false"
 
       - name: Check Cargo crate publish plan
         run: bash scripts/ci/publish-cargo-crates.sh --check
@@ -1221,7 +1246,7 @@ jobs:
 
       - name: Install cargo-hack
         # https://github.com/taiki-e/install-action
-        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
         with:
           tool: cargo-hack
 
@@ -1278,7 +1303,7 @@ jobs:
 
       - name: Set up Python
         # https://github.com/actions/setup-python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -1324,7 +1349,6 @@ jobs:
           fi
 
       - name: Create draft GitHub release
-        id: create-release
         # zizmor: ignore[superfluous-actions] Retains idempotent draft updates and retries
         # https://github.com/softprops/action-gh-release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
@@ -1367,8 +1391,6 @@ jobs:
           python-version: "3.13"
           free-disk-space: "true"
           uv-cache-enabled: "false"
-          prek-cache-enabled: "false"
-          capnp-cache-enabled: "false"
           rust-cache-enabled: "false"
 
       - name: Build sdist
@@ -1468,7 +1490,7 @@ jobs:
 
       - name: Set up Python
         # https://github.com/actions/setup-python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -1478,7 +1500,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ steps.uv-version.outputs.uv_version }}
           prune-cache: true
@@ -1544,7 +1566,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
@@ -1633,10 +1655,7 @@ jobs:
           python-version: "3.13"
           build-type: "release"
           uv-cache-enabled: "false"
-          prek-cache-enabled: "false"
-          capnp-cache-enabled: "false"
           rust-cache-enabled: "false"
-          rust-cache-save-if: "false"
 
       - name: Check Cargo crate publish plan
         run: bash scripts/ci/publish-cargo-crates.sh --check
@@ -1644,7 +1663,7 @@ jobs:
       - name: Authenticate to crates.io
         id: crates-io-auth
         # https://github.com/rust-lang/crates-io-auth-action
-        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish Cargo crates
         env:
@@ -1700,7 +1719,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
@@ -1803,7 +1822,7 @@ jobs:
 
       - name: Install uv
         # https://github.com/astral-sh/setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
@@ -2021,7 +2040,7 @@ jobs:
           persist-credentials: false
 
       # https://github.com/actions/setup-python
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
@@ -2031,7 +2050,7 @@ jobs:
           echo "PYPI_ATTESTATIONS_VERSION=$(bash scripts/tool-version.sh pypi-attestations)" >> "$GITHUB_ENV"
 
       # https://github.com/astral-sh/setup-uv
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false

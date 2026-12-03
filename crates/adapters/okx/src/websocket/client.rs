@@ -35,7 +35,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use nautilus_common::live::dst::time;
 use nautilus_core::{
     AtomicMap, AtomicTime, UUID4, UnixNanos,
@@ -61,7 +61,7 @@ use nautilus_network::{
     ratelimiter::quota::Quota,
     websocket::{
         AUTHENTICATION_TIMEOUT_SECS, AuthTracker, SubscriptionState, TEXT_PING, TransportBackend,
-        WebSocketClient, WebSocketConfig, channel_message_handler,
+        WebSocketClient, WebSocketConfig,
     },
 };
 use parking_lot::Mutex;
@@ -75,17 +75,18 @@ use super::{
     error::OKXWsError,
     handler::{HandlerCommand, OKXWsFeedHandler, SnapshotGate},
     messages::{
-        OKXAuthentication, OKXAuthenticationArg, OKXSubscriptionArg, OKXWsMessage, OKXWsRequest,
-        WsAmendOrderParamsBuilder, WsAttachAlgoOrdParams, WsCancelOrderParamsBuilder,
+        OKXAuthentication, OKXAuthenticationArg, OKXSubscriptionArg, OKXWsInbound, OKXWsMessage,
+        OKXWsRequest, WsAmendOrderParamsBuilder, WsAttachAlgoOrdParams, WsCancelOrderParamsBuilder,
         WsMassCancelParams, WsPostOrderParamsBuilder,
     },
     subscription::{is_topic_subscribed, topic_from_subscription_arg},
 };
 use crate::common::{
     consts::{
-        OKX_NAUTILUS_BROKER_ID, OKX_SUPPORTED_ORDER_TYPES, OKX_SUPPORTED_TIME_IN_FORCE,
-        OKX_WS_PUBLIC_URL, OKX_WS_TOPIC_DELIMITER, okx_market_target_currency,
-        okx_reduce_only_wire_value, select_book_channel, spot_trade_quote_ccy_wire_value,
+        OKX_NAUTILUS_BROKER_ID, OKX_SUPPORTED_ORDER_TYPES, OKX_WS_PUBLIC_URL,
+        OKX_WS_TOPIC_DELIMITER, okx_market_target_currency, okx_reduce_only_wire_value,
+        select_book_channel, spot_trade_quote_ccy_wire_value, validate_order_time_in_force,
+        validate_regular_order_params,
     },
     credential::Credential,
     enums::{
@@ -202,7 +203,7 @@ pub static OKX_RATE_LIMIT_KEY_ALGO_CANCEL: LazyLock<[Ustr; 1]> =
 /// Context stored at order submission time for correlating venue responses.
 ///
 /// Fields are read in `python/websocket.rs` (behind the `python` feature gate).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(dead_code)]
 #[allow(
     clippy::struct_field_names,
@@ -233,7 +234,7 @@ pub struct OKXWebSocketClient {
     signal: Arc<AtomicBool>,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
-    out_rx: Option<Arc<tokio::sync::mpsc::UnboundedReceiver<OKXWsMessage>>>,
+    out_rx: Option<Arc<tokio::sync::mpsc::UnboundedReceiver<OKXWsInbound<OKXWsMessage>>>>,
     handler_tasks: Arc<TaskGroup>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     handler_abort: Arc<Mutex<CancellationToken>>,
@@ -244,6 +245,7 @@ pub struct OKXWebSocketClient {
     inst_id_code_cache: Arc<AtomicMap<Ustr, u64>>,
     trade_quote_ccy_lists: Arc<AtomicMap<Ustr, Vec<Ustr>>>,
     spot_trade_quote_ccy: Arc<Mutex<Option<Ustr>>>,
+    order_request_ttl_ms: Option<u64>,
     pub(crate) pending_orders: Arc<DashMap<String, PendingOrderInfo>>,
     pub(crate) pending_cancels: Arc<DashMap<String, PendingOrderInfo>>,
     pub(crate) pending_amends: Arc<DashMap<String, PendingOrderInfo>>,
@@ -375,6 +377,7 @@ impl OKXWebSocketClient {
             inst_id_code_cache: Arc::new(AtomicMap::new()),
             trade_quote_ccy_lists: Arc::new(AtomicMap::new()),
             spot_trade_quote_ccy: Arc::new(Mutex::new(None)),
+            order_request_ttl_ms: None,
             pending_orders: Arc::new(DashMap::new()),
             pending_cancels: Arc::new(DashMap::new()),
             pending_amends: Arc::new(DashMap::new()),
@@ -394,6 +397,22 @@ impl OKXWebSocketClient {
     pub fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(Arc::new(control));
         self
+    }
+
+    /// Sets the TTL used to derive `expTime` on place and amend requests.
+    ///
+    /// Each request carries `expTime = now + ttl_ms`, computed when the request is built.
+    /// OKX does not process the request if its server time is past `expTime`. `None` omits
+    /// `expTime`.
+    #[must_use]
+    pub fn with_order_request_ttl_ms(mut self, ttl_ms: Option<u64>) -> Self {
+        self.order_request_ttl_ms = ttl_ms;
+        self
+    }
+
+    fn order_request_exp_time(&self) -> Option<String> {
+        self.order_request_ttl_ms
+            .map(|ttl_ms| self.clock.get_time_ms().saturating_add(ttl_ms).to_string())
     }
 
     /// Creates a new [`OKXWebSocketClient`] instance.
@@ -629,6 +648,14 @@ impl OKXWebSocketClient {
     ///
     /// Returns an error if the connection process fails.
     pub async fn connect(&mut self) -> anyhow::Result<()> {
+        self.connect_inner(false).await
+    }
+
+    pub(crate) async fn connect_market_data(&mut self) -> anyhow::Result<()> {
+        self.connect_inner(true).await
+    }
+
+    async fn connect_inner(&mut self, market_data: bool) -> anyhow::Result<()> {
         let connect_lock = Arc::clone(&self.connect_lock);
         let _connect_guard = connect_lock.lock().await;
 
@@ -662,7 +689,7 @@ impl OKXWebSocketClient {
         // Reset signal so is_active()/is_closed() work after a previous close()
         self.signal.store(false, Ordering::Release);
 
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) = super::handler::channel_timestamped_messages(self.clock);
 
         // No-op ping handler: handler owns the WebSocketClient and responds to pings directly
         // in the message loop for minimal latency (see handler.rs TEXT_PONG response)
@@ -747,7 +774,7 @@ impl OKXWebSocketClient {
         let connection_mode = ws_client.connection_mode_atomic();
         let reconnect_handle = ws_client.reconnect_handle();
 
-        let (msg_tx, rx) = tokio::sync::mpsc::unbounded_channel::<OKXWsMessage>();
+        let (msg_tx, rx) = tokio::sync::mpsc::unbounded_channel::<OKXWsInbound<OKXWsMessage>>();
 
         self.out_rx = Some(Arc::new(rx));
 
@@ -812,11 +839,11 @@ impl OKXWebSocketClient {
                             log::debug!("Handler task aborted");
                             break;
                         }
-                        message = handler.next() => message,
+                        message = handler.next_inbound(market_data) => message,
                     };
 
                     match message {
-                        Some(OKXWsMessage::Reconnected) => {
+                        Some(OKXWsInbound::Standard(OKXWsMessage::Reconnected)) => {
                             let epoch = ws_client.connection_epoch();
 
                             if !advance_reconnect_epoch(
@@ -874,7 +901,7 @@ impl OKXWebSocketClient {
                                 break;
                             }
                         }
-                        Some(OKXWsMessage::Authenticated) => {
+                        Some(OKXWsInbound::Standard(OKXWsMessage::Authenticated)) => {
                             if has_reconnected {
                                 resubscribe_all();
                             }
@@ -982,6 +1009,13 @@ impl OKXWebSocketClient {
     /// - The websocket is not connected.
     /// - `stream_data` has already been called somewhere else (stream receiver is then taken).
     pub fn stream(&mut self) -> impl Stream<Item = OKXWsMessage> + 'static {
+        self.inbound_stream()
+            .filter_map(|message| std::future::ready(message.into_standard()))
+    }
+
+    pub(crate) fn inbound_stream(
+        &mut self,
+    ) -> impl Stream<Item = OKXWsInbound<OKXWsMessage>> + 'static {
         let rx = self
             .out_rx
             .take()
@@ -1102,17 +1136,8 @@ impl OKXWebSocketClient {
     }
 
     async fn subscribe(&self, args: Vec<OKXSubscriptionArg>) -> Result<(), OKXWsError> {
-        // Send the command first; only update local state on success
-        self.cmd_tx
-            .read()
-            .await
-            .send(HandlerCommand::Subscribe { args: args.clone() })
-            .map_err(|e| {
-                OKXWsError::ClientError(format!("Failed to send subscribe command: {e}"))
-            })?;
-
-        self.record_subscriptions(&args);
-        Ok(())
+        let sender = self.cmd_tx.read().await;
+        self.send_subscription(&sender, &args, true)
     }
 
     fn record_subscriptions(&self, args: &[OKXSubscriptionArg]) {
@@ -1128,17 +1153,64 @@ impl OKXWebSocketClient {
     }
 
     async fn unsubscribe(&self, args: Vec<OKXSubscriptionArg>) -> Result<(), OKXWsError> {
-        self.cmd_tx
-            .read()
-            .await
-            .send(HandlerCommand::Unsubscribe { args: args.clone() })
-            .map_err(|e| {
-                OKXWsError::ClientError(format!("Failed to send unsubscribe command: {e}"))
-            })?;
+        let sender = self.cmd_tx.read().await;
+        self.send_subscription(&sender, &args, false)
+    }
 
-        for arg in &args {
-            let topic = topic_from_subscription_arg(arg);
-            self.subscriptions_state.mark_unsubscribe(&topic);
+    pub(crate) fn queue_quote_subscription(
+        &self,
+        instrument_id: InstrumentId,
+        channel: OKXWsChannel,
+        subscribe: bool,
+    ) -> Result<(), OKXWsError> {
+        // The data client owns sender publication and serializes it with quote commands
+        let sender = self.cmd_tx.try_read().map_err(|_| {
+            OKXWsError::HandlerUnavailable("WebSocket handler sender is being replaced".into())
+        })?;
+
+        let args = [OKXSubscriptionArg {
+            channel,
+            inst_type: None,
+            inst_family: None,
+            inst_id: Some(instrument_id.symbol.inner()),
+        }];
+
+        self.send_subscription(&sender, &args, subscribe)
+    }
+
+    fn send_subscription(
+        &self,
+        sender: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        args: &[OKXSubscriptionArg],
+        subscribe: bool,
+    ) -> Result<(), OKXWsError> {
+        let (command, operation) = if subscribe {
+            (
+                HandlerCommand::Subscribe {
+                    args: args.to_vec(),
+                },
+                "subscribe",
+            )
+        } else {
+            (
+                HandlerCommand::Unsubscribe {
+                    args: args.to_vec(),
+                },
+                "unsubscribe",
+            )
+        };
+
+        sender.send(command).map_err(|e| {
+            OKXWsError::ClientError(format!("Failed to send {operation} command: {e}"))
+        })?;
+
+        if subscribe {
+            self.record_subscriptions(args);
+        } else {
+            for arg in args {
+                let topic = topic_from_subscription_arg(arg);
+                self.subscriptions_state.mark_unsubscribe(&topic);
+            }
         }
 
         Ok(())
@@ -1454,8 +1526,9 @@ impl OKXWebSocketClient {
 
     /// Subscribes to trade data for an instrument.
     ///
-    /// When `aggregated` is `false`, subscribes to the `trades` channel (per-match updates).
-    /// When `aggregated` is `true`, subscribes to the `trades-all` channel (aggregated updates).
+    /// When `aggregated` is `false`, subscribes to the `trades` channel, where one update can
+    /// aggregate several trades. When `aggregated` is `true`, subscribes to the `trades-all`
+    /// channel, where each update carries one trade.
     ///
     /// # Errors
     ///
@@ -2293,7 +2366,7 @@ impl OKXWebSocketClient {
         let request = OKXWsRequest::<Value> {
             id: Some(request_id.clone()),
             op: super::enums::OKXWsOperation::BatchOrders,
-            exp_time: None,
+            exp_time: self.order_request_exp_time(),
             args,
         };
 
@@ -2368,7 +2441,7 @@ impl OKXWebSocketClient {
         let request = OKXWsRequest::<Value> {
             id: Some(request_id.clone()),
             op: super::enums::OKXWsOperation::BatchAmendOrders,
-            exp_time: None,
+            exp_time: self.order_request_exp_time(),
             args,
         };
 
@@ -2432,13 +2505,7 @@ impl OKXWebSocketClient {
             )));
         }
 
-        if let Some(tif) = time_in_force
-            && !OKX_SUPPORTED_TIME_IN_FORCE.contains(&tif)
-        {
-            return Err(OKXWsError::ClientError(format!(
-                "Unsupported time in force: {tif:?}",
-            )));
-        }
+        validate_order_time_in_force(time_in_force).map_err(OKXWsError::ClientError)?;
 
         let mut builder = WsPostOrderParamsBuilder::default();
 
@@ -2539,11 +2606,15 @@ impl OKXWebSocketClient {
         // OKX implements FOK/IOC as order types rather than separate time-in-force
         // Market + FOK is unsupported (FOK requires a limit price)
         // optimal_limit_ioc is only supported for SWAP/FUTURES, not SPOT or OPTION
-        if rpi && order_type != OrderType::Limit {
-            return Err(OKXWsError::ClientError(
-                "OKX RPI orders require a limit order".to_string(),
-            ));
-        }
+        validate_regular_order_params(
+            instrument_type,
+            order_type,
+            time_in_force,
+            post_only.unwrap_or(false),
+            rpi,
+            outcome.as_deref(),
+        )
+        .map_err(OKXWsError::ClientError)?;
 
         let (okx_ord_type, price) = if rpi {
             (OKXOrderType::Rpi, price)
@@ -2551,11 +2622,6 @@ impl OKXWebSocketClient {
             (OKXOrderType::PostOnly, price)
         } else if let Some(tif) = time_in_force {
             match (order_type, tif) {
-                (OrderType::Market, TimeInForce::Fok) => {
-                    return Err(OKXWsError::ClientError(
-                        "Market orders with FOK time-in-force are not supported by OKX. Use Limit order with FOK instead.".to_string()
-                    ));
-                }
                 (OrderType::Market, TimeInForce::Ioc) => {
                     // optimal_limit_ioc only works for SWAP/FUTURES
                     if matches!(
@@ -2578,12 +2644,6 @@ impl OKXWebSocketClient {
         log::debug!(
             "Order type mapping: order_type={order_type:?}, time_in_force={time_in_force:?}, post_only={post_only:?} -> okx_ord_type={okx_ord_type:?}"
         );
-
-        if instrument_type == OKXInstrumentType::Events && outcome.is_none() {
-            return Err(OKXWsError::ClientError(
-                "OKX event contract orders require `outcome`".to_string(),
-            ));
-        }
 
         if let Some(outcome) = outcome {
             builder.outcome(outcome);
@@ -2631,7 +2691,7 @@ impl OKXWebSocketClient {
         let request = OKXWsRequest {
             id: Some(request_id.clone()),
             op: super::enums::OKXWsOperation::Order,
-            exp_time: None,
+            exp_time: self.order_request_exp_time(),
             args: vec![params],
         };
 
@@ -2786,7 +2846,7 @@ impl OKXWebSocketClient {
         let request = OKXWsRequest {
             id: Some(request_id.clone()),
             op: super::enums::OKXWsOperation::AmendOrder,
-            exp_time: None,
+            exp_time: self.order_request_exp_time(),
             args: vec![params],
         };
 
@@ -3626,7 +3686,7 @@ mod tests {
         },
         websocket::{
             handler::is_post_only_auto_cancel,
-            messages::{OKXOrderMsg, OKXWebSocketError, OKXWsFrame},
+            messages::{OKXOrderMsg, OKXWsFrame},
         },
     };
 
@@ -3665,6 +3725,15 @@ mod tests {
         let now = UnixNanos::new(1_700_000_000_999_999_999);
 
         assert_eq!(authentication_timestamp(now), "1700000000");
+    }
+
+    #[rstest]
+    #[case(None, None)]
+    #[case(Some(u64::MAX), Some(u64::MAX.to_string()))]
+    fn test_order_request_exp_time(#[case] ttl_ms: Option<u64>, #[case] expected: Option<String>) {
+        let client = OKXWebSocketClient::default().with_order_request_ttl_ms(ttl_ms);
+
+        assert_eq!(client.order_request_exp_time(), expected);
     }
 
     #[rstest]
@@ -4046,69 +4115,6 @@ mod tests {
             "Cannot connect while previous WebSocket handler task is still running"
         );
         assert!(!client.has_task());
-    }
-
-    #[rstest]
-    fn test_websocket_error_handling() {
-        let clock = get_atomic_clock_realtime();
-        let ts = clock.get_time_ns().as_u64();
-
-        let error = OKXWebSocketError {
-            code: "60012".to_string(),
-            message: "Invalid request".to_string(),
-            conn_id: None,
-            timestamp: ts,
-        };
-
-        assert_eq!(error.code, "60012");
-        assert_eq!(error.message, "Invalid request");
-        assert_eq!(error.timestamp, ts);
-
-        let nautilus_msg = OKXWsMessage::Error(error);
-        match nautilus_msg {
-            OKXWsMessage::Error(e) => {
-                assert_eq!(e.code, "60012");
-                assert_eq!(e.message, "Invalid request");
-            }
-            _ => panic!("Expected Error variant"),
-        }
-    }
-
-    #[rstest]
-    fn test_websocket_error_scenarios() {
-        let clock = get_atomic_clock_realtime();
-        let ts = clock.get_time_ns().as_u64();
-
-        let error_scenarios = vec![
-            ("60012", "Invalid request", None),
-            ("60009", "Invalid API key", Some("conn-123".to_string())),
-            ("60014", "Too many requests", None),
-            ("50001", "Order not found", None),
-        ];
-
-        for (code, message, conn_id) in error_scenarios {
-            let error = OKXWebSocketError {
-                code: code.to_string(),
-                message: message.to_string(),
-                conn_id: conn_id.clone(),
-                timestamp: ts,
-            };
-
-            assert_eq!(error.code, code);
-            assert_eq!(error.message, message);
-            assert_eq!(error.conn_id, conn_id);
-            assert_eq!(error.timestamp, ts);
-
-            let nautilus_msg = OKXWsMessage::Error(error);
-            match nautilus_msg {
-                OKXWsMessage::Error(e) => {
-                    assert_eq!(e.code, code);
-                    assert_eq!(e.message, message);
-                    assert_eq!(e.conn_id, conn_id);
-                }
-                _ => panic!("Expected Error variant"),
-            }
-        }
     }
 
     #[rstest]
@@ -4504,119 +4510,5 @@ mod tests {
         msg.ord_type = OKXOrderType::PostOnly;
 
         assert!(!is_post_only_auto_cancel(&msg));
-    }
-
-    #[tokio::test]
-    async fn test_batch_cancel_orders_with_multiple_orders() {
-        use nautilus_model::identifiers::{ClientOrderId, InstrumentId, VenueOrderId};
-
-        let client = OKXWebSocketClient::new(
-            Some("wss://test.okx.com".to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            TransportBackend::default(),
-            None,
-        )
-        .expect("Failed to create client");
-
-        let instrument_id = InstrumentId::from("BTC-USDT.OKX");
-        let client_order_id1 = ClientOrderId::new("order1");
-        let client_order_id2 = ClientOrderId::new("order2");
-        let venue_order_id1 = VenueOrderId::new("venue1");
-        let venue_order_id2 = VenueOrderId::new("venue2");
-
-        let orders = vec![
-            (instrument_id, Some(client_order_id1), Some(venue_order_id1)),
-            (instrument_id, Some(client_order_id2), Some(venue_order_id2)),
-        ];
-
-        let result = client.batch_cancel_orders(orders).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_batch_cancel_orders_with_only_client_order_id() {
-        use nautilus_model::identifiers::{ClientOrderId, InstrumentId};
-
-        let client = OKXWebSocketClient::new(
-            Some("wss://test.okx.com".to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            TransportBackend::default(),
-            None,
-        )
-        .expect("Failed to create client");
-
-        let instrument_id = InstrumentId::from("BTC-USDT.OKX");
-        let client_order_id = ClientOrderId::new("order1");
-
-        let orders = vec![(instrument_id, Some(client_order_id), None)];
-
-        let result = client.batch_cancel_orders(orders).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_batch_cancel_orders_with_only_venue_order_id() {
-        use nautilus_model::identifiers::{InstrumentId, VenueOrderId};
-
-        let client = OKXWebSocketClient::new(
-            Some("wss://test.okx.com".to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            TransportBackend::default(),
-            None,
-        )
-        .expect("Failed to create client");
-
-        let instrument_id = InstrumentId::from("BTC-USDT.OKX");
-        let venue_order_id = VenueOrderId::new("venue1");
-
-        let orders = vec![(instrument_id, None, Some(venue_order_id))];
-
-        let result = client.batch_cancel_orders(orders).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_batch_cancel_orders_with_both_ids() {
-        use nautilus_model::identifiers::{ClientOrderId, InstrumentId, VenueOrderId};
-
-        let client = OKXWebSocketClient::new(
-            Some("wss://test.okx.com".to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            TransportBackend::default(),
-            None,
-        )
-        .expect("Failed to create client");
-
-        let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
-        let client_order_id = ClientOrderId::new("order1");
-        let venue_order_id = VenueOrderId::new("venue1");
-
-        let orders = vec![(instrument_id, Some(client_order_id), Some(venue_order_id))];
-
-        let result = client.batch_cancel_orders(orders).await;
-
-        assert!(result.is_err());
     }
 }

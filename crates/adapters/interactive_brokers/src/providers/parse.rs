@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Instrument parsing utilities for converting IB ContractDetails to Nautilus instruments.
+//! Instrument parsing utilities for converting IB `ContractDetails` to Nautilus instruments.
 
 use std::str::FromStr;
 
@@ -104,7 +104,7 @@ pub(crate) fn trim_last_trade_date(contract: &mut ibapi::contracts::Contract) ->
     Some(time_and_zone)
 }
 
-/// Convert timestamp string to UnixNanos.
+/// Convert timestamp string to `UnixNanos`.
 ///
 /// Handles formats like "20230101" or "20230101 00:00:00 UTC". A date alone takes its time
 /// from the `last_trade_time` of `details` if it holds one, otherwise from its trading session.
@@ -224,7 +224,7 @@ fn localize_expiry(datetime: DateTime, timezone: &str, expiry: &str) -> anyhow::
     }
 }
 
-/// Parse an IB ContractDetails to a Nautilus instrument.
+/// Parse an IB `ContractDetails` to a Nautilus instrument.
 ///
 /// # Errors
 ///
@@ -256,6 +256,10 @@ fn ib_contract_info(details: &ibapi::contracts::ContractDetails) -> nautilus_cor
     info.insert(
         "priceMagnifier".to_string(),
         serde_json::Value::from(details.price_magnifier),
+    );
+    info.insert(
+        "orderTypes".to_string(),
+        serde_json::Value::from(details.order_types.join(",")),
     );
     nautilus_core::Params::new(info)
 }
@@ -498,6 +502,7 @@ fn parse_option_contract(
             details.under_symbol.clone()
         };
 
+    let currency = Currency::from(details.contract.currency.to_string());
     let instrument = OptionContract::builder()
         .instrument_id(instrument_id)
         .raw_symbol(Symbol::from(details.contract.local_symbol.as_str()))
@@ -505,7 +510,9 @@ fn parse_option_contract(
         .underlying(Ustr::from(underlying.as_str()))
         .option_kind(option_kind)
         .strike_price(Price::new(strike, price_precision))
-        .currency(Currency::from(details.contract.currency.to_string()))
+        .quote_currency(currency)
+        .settlement_currency(currency)
+        .strike_currency(currency)
         .activation_ns(activation_ns)
         .expiration_ns(expiration_ns)
         .price_precision(price_precision)
@@ -896,6 +903,41 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_contract_preserves_order_types_in_info() {
+        let details = ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("AAPL"),
+                security_type: SecurityType::Stock,
+                exchange: Exchange::from("SMART"),
+                primary_exchange: Exchange::from("NASDAQ"),
+                currency: Currency::from("USD"),
+                local_symbol: String::from("AAPL"),
+                ..Default::default()
+            },
+            min_tick: 0.01,
+            order_types: vec![
+                String::from("ALGO"),
+                String::from("LMT"),
+                String::from("MKT"),
+            ],
+            ..Default::default()
+        };
+
+        let instrument_id = InstrumentId::new(NautilusSymbol::from("AAPL"), Venue::from("XNAS"));
+
+        let instrument = parse_ib_contract_to_instrument(&details, instrument_id).unwrap();
+
+        let InstrumentAny::Equity(equity) = instrument else {
+            panic!("expected equity");
+        };
+
+        assert_eq!(
+            equity.info.unwrap().get("orderTypes"),
+            Some(&serde_json::Value::from("ALGO,LMT,MKT"))
+        );
+    }
+
+    #[rstest]
     #[case("100", 100.0)]
     #[case("", 1.0)]
     #[case("not-a-number", 1.0)]
@@ -1095,8 +1137,8 @@ mod tests {
 
 /// Parse index contract (IND).
 ///
-/// Note: Indices are typically not directly tradable. This creates a CurrencyPair
-/// representation as a placeholder until IndexInstrument type is available.
+/// Note: Indices are typically not directly tradable. This creates a `CurrencyPair`
+/// representation as a placeholder until `IndexInstrument` type is available.
 fn parse_index_contract(
     details: &ibapi::contracts::ContractDetails,
     instrument_id: InstrumentId,
@@ -1122,7 +1164,7 @@ fn parse_index_contract(
     InstrumentAny::from(instrument)
 }
 
-/// Parse a spread instrument ID into an OptionSpread instrument.
+/// Parse a spread instrument ID into an `OptionSpread` instrument.
 ///
 /// This implements the same logic as Python's `parse_spread_instrument_id`.
 /// Uses contract details from the first leg to determine spread properties.

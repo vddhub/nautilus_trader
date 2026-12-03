@@ -37,7 +37,7 @@ use nautilus_model::{
         },
     },
     enums::{
-        AccountType, BookType, LiquiditySide, OrderSide, OrderStatus, OrderType,
+        AccountType, BookType, GreeksConvention, LiquiditySide, OrderSide, OrderStatus, OrderType,
         PositionAdjustmentType, PositionSide, TimeInForce,
     },
     events::{
@@ -1306,7 +1306,7 @@ fn data_requests() -> Vec<(String, RequestCommand)> {
                     end,
                     UUID4::new(),
                     ts_init,
-                    parameters.clone(),
+                    parameters,
                     Some(UUID4::new()),
                 )),
             ),
@@ -1546,7 +1546,7 @@ fn market_data(config: &Run<'_>) {
 
     let greeks = OptionGreeks {
         instrument_id,
-        convention: Default::default(),
+        convention: GreeksConvention::default(),
         greeks: OptionGreekValues {
             delta: 0.41,
             gamma: 0.02,

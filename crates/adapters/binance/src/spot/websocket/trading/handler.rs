@@ -527,8 +527,7 @@ impl BinanceSpotWsTradingHandler {
                         let subscription_id = json
                             .get("result")
                             .and_then(|r| r.get("subscriptionId"))
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
+                            .map_or_default(|v| v.to_string());
                         log::debug!("User data stream subscribed: id={subscription_id}");
                         self.emit(BinanceSpotWsTradingMessage::UserDataSubscribed {
                             subscription_id,
@@ -741,9 +740,9 @@ impl BinanceSpotWsTradingHandler {
         }
     }
 
-    /// Parses the WebSocketResponse SBE envelope.
+    /// Parses the `WebSocketResponse` SBE envelope.
     ///
-    /// Returns (request_id, status, result_payload).
+    /// Returns (`request_id`, status, `result_payload`).
     fn parse_envelope(&self, data: &[u8]) -> Result<(String, u16, Vec<u8>), BinanceWsApiError> {
         if data.len() < message_header_codec::ENCODED_LENGTH {
             return Err(BinanceWsApiError::DecodeError(
@@ -956,7 +955,7 @@ pub(crate) fn classify_user_data_event(
 /// Parses the `event_time` from an SBE `ServerShutdownEvent` (template 610) frame.
 ///
 /// The SBE field is microseconds; the trading message variant documents
-/// milliseconds (matching the JSON dispatch), so this divides by 1_000.
+/// milliseconds (matching the JSON dispatch), so this divides by `1_000`.
 /// Returns `0` when the buffer is too short to contain the field.
 pub(crate) fn parse_server_shutdown_event_time_ms(data: &[u8]) -> i64 {
     if data.len() < message_header_codec::ENCODED_LENGTH + 8 {
@@ -1280,14 +1279,14 @@ mod tests {
         #[case] event_time_us: i64,
         #[case] expected_ms: i64,
     ) {
-        let mut buf = vec![0u8; message_header_codec::ENCODED_LENGTH];
+        let mut buf = vec![0_u8; message_header_codec::ENCODED_LENGTH];
         buf.extend_from_slice(&event_time_us.to_le_bytes());
         assert_eq!(parse_server_shutdown_event_time_ms(&buf), expected_ms);
     }
 
     #[rstest]
     fn test_parse_server_shutdown_event_time_ms_short_buffer_returns_zero() {
-        let buf = vec![0u8; message_header_codec::ENCODED_LENGTH + 4];
+        let buf = vec![0_u8; message_header_codec::ENCODED_LENGTH + 4];
         assert_eq!(parse_server_shutdown_event_time_ms(&buf), 0);
     }
 

@@ -14,10 +14,14 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use nautilus_common::{
     live::dispatch::DispatchMessage,
     messages::{DataEvent, ExecutionEvent, data::DataCommand},
@@ -38,12 +42,26 @@ pub struct RunnerChannelMetricsSnapshot {
     pub last_dispatch_at_ns: u64,
 }
 
-/// Primitive metrics for `LiveNode::run` dispatch and loop work after startup.
+/// Progress through the final shutdown queue drain.
+///
+/// Published at the start, after every 10,000 handled or discarded entries, and at completion.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalDrainSnapshot {
+    /// Sum of the separately sampled internal channel depths and the deferred execution event count.
+    pub initial_backlog: usize,
+    /// Number of entries counted once their handlers return or the drain discards them.
+    pub processed: usize,
+    /// Whether the final pass finished.
+    pub complete: bool,
+}
+
+/// Primitive metrics for live runner dispatch, loop work, and the final shutdown drain.
 ///
 /// Rates, mean dispatch time, backlog pressure, and utilization are derived by callers from
-/// successive snapshots. Values reset each time `LiveNode::run` enters steady state.
-/// Residual channel dispatch during shutdown grace is included, but the final post-loop
-/// drain is not. Snapshots are lock-free and may not be a consistent cross-field view.
+/// successive snapshots. Dispatch and loop metrics reset each time `LiveNode::run` enters
+/// steady state and include channel dispatch during the shutdown grace period. Snapshots
+/// are lock-free and may sample dispatch fields at different times.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerMetricsSnapshot {
@@ -65,12 +83,14 @@ pub struct RunnerMetricsSnapshot {
     pub external_msgbus_busy_ns: u64,
     /// Monotonic nanoseconds since the steady-state runner loop started.
     pub elapsed_ns: u64,
+    /// Latest final drain sample, cleared when the node enters `Starting`.
+    pub final_drain: Option<FinalDrainSnapshot>,
 }
 
 /// Derived deltas between two `LiveNode::run` runner metrics snapshots.
 ///
-/// Values are saturating differences between two [`RunnerMetricsSnapshot`] samples. Queue depths
-/// and last-dispatch timestamps remain snapshot-only point-in-time values.
+/// Values are saturating differences between two [`RunnerMetricsSnapshot`] samples. Queue depths,
+/// last-dispatch timestamps, and final drain progress are snapshot-only values.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunnerMetricsDelta {
@@ -201,15 +221,7 @@ impl RunnerMetricsDelta {
     /// Returns zero when the channel dispatched no messages.
     #[must_use]
     pub fn channel_mean_dispatch_ns(&self, channel: SystemChannel) -> u64 {
-        let (dispatched, dispatch_busy_ns) = match channel {
-            SystemChannel::TimeEvents => (self.time_events, self.time_events_busy_ns),
-            SystemChannel::ExecEvents => (self.exec_events, self.exec_events_busy_ns),
-            SystemChannel::ExecCommands => (self.exec_commands, self.exec_commands_busy_ns),
-            SystemChannel::DataEvents => (self.data_events, self.data_events_busy_ns),
-            SystemChannel::DataCommands => (self.data_commands, self.data_commands_busy_ns),
-        };
-
-        dispatch_busy_ns.checked_div(dispatched).unwrap_or(0)
+        self.channel_dispatch_stats(channel).1
     }
 
     /// Returns the total nanoseconds spent in timed runner-loop work.
@@ -218,6 +230,19 @@ impl RunnerMetricsDelta {
         self.dispatch_busy_ns
             .saturating_add(self.maintenance_busy_ns)
             .saturating_add(self.external_msgbus_busy_ns)
+    }
+
+    pub(super) fn channel_dispatch_stats(&self, channel: SystemChannel) -> (u64, u64) {
+        let (dispatched, dispatch_busy_ns) = match channel {
+            SystemChannel::TimeEvents => (self.time_events, self.time_events_busy_ns),
+            SystemChannel::ExecEvents => (self.exec_events, self.exec_events_busy_ns),
+            SystemChannel::ExecCommands => (self.exec_commands, self.exec_commands_busy_ns),
+            SystemChannel::DataEvents => (self.data_events, self.data_events_busy_ns),
+            SystemChannel::DataCommands => (self.data_commands, self.data_commands_busy_ns),
+        };
+
+        let mean_dispatch_ns = dispatch_busy_ns.checked_div(dispatched).unwrap_or(0);
+        (dispatched, mean_dispatch_ns)
     }
 }
 
@@ -243,6 +268,7 @@ pub(crate) struct RunnerMetrics {
     maintenance_busy_ns: AtomicU64,
     external_msgbus_busy_ns: AtomicU64,
     elapsed_ns: AtomicU64,
+    final_drain: ArcSwapOption<FinalDrainSnapshot>,
 }
 
 impl RunnerMetrics {
@@ -279,7 +305,20 @@ impl RunnerMetrics {
             maintenance_busy_ns: self.maintenance_busy_ns.load(Ordering::Relaxed),
             external_msgbus_busy_ns: self.external_msgbus_busy_ns.load(Ordering::Relaxed),
             elapsed_ns: self.elapsed_ns.load(Ordering::Relaxed),
+            final_drain: self.final_drain.load().as_deref().copied(),
         }
+    }
+
+    pub(crate) fn record_final_drain(&self, pending: usize, processed: usize, complete: bool) {
+        self.final_drain.store(Some(Arc::new(FinalDrainSnapshot {
+            initial_backlog: pending,
+            processed,
+            complete,
+        })));
+    }
+
+    pub(super) fn clear_final_drain(&self) {
+        self.final_drain.store(None);
     }
 
     pub(crate) fn record_dispatch(
@@ -932,6 +971,7 @@ mod tests {
             maintenance_busy_ns,
             external_msgbus_busy_ns,
             elapsed_ns,
+            final_drain: None,
         }
     }
 

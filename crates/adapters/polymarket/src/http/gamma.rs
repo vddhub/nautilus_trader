@@ -21,13 +21,15 @@
 //! - `/events/keyset` accepts at most 500 items per page.
 //! - Keyset endpoints reject `offset`; the paginators apply a requested initial
 //!   offset locally for compatibility.
-//! - `next_cursor` is absent on the final page.
+//! - Missing `next_cursor` ends pagination; a full final page can still include one.
 //! - `condition_ids=` accepts at most 100 IDs per request, so `load_ids` for
-//!   larger sets chunks the request and unions the responses.
+//!   larger sets chunks the request and unions the responses. `condition_ids`
+//!   lookups stop at one market per distinct ID, since a redundant cursor request
+//!   can exceed Gamma's URI limit (HTTP 414).
 
 use std::{collections::HashMap, future::Future, result::Result as StdResult, sync::Arc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use jiff::Timestamp;
 use nautilus_common::live::dst;
 use nautilus_core::{
@@ -67,22 +69,33 @@ use crate::{
 const GAMMA_MARKETS_KEYSET_PAGE_LIMIT: u32 = 100;
 const GAMMA_EVENTS_KEYSET_PAGE_LIMIT: u32 = 500;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GammaStop {
     CallerCapped,
+}
+
+fn http_retry_manager(max_retries: u32) -> Arc<RetryManager<Error>> {
+    Arc::new(RetryManager::new(RetryConfig {
+        max_retries,
+        jitter_ms: 1_000,
+        operation_timeout_ms: None,
+        max_elapsed_ms: Some(180_000),
+        ..RetryConfig::default()
+    }))
 }
 
 /// Provides a raw HTTP client for the Polymarket Gamma API.
 ///
 /// Handles HTTP transport for fetching market data from the public Gamma API.
 /// Retries transient failures per request. No authentication is required.
-/// Uses three retries with exponential backoff and a 180-second total budget.
+/// Defaults to three retries with exponential backoff and a 180-second total budget.
 /// The configured HTTP timeout bounds each attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaRawHttpClient {
     client: HttpClient,
     base_url: String,
     retry_manager: Arc<RetryManager<Error>>,
+    limit_tracked_refresh: bool,
 }
 
 impl PolymarketGammaRawHttpClient {
@@ -117,12 +130,8 @@ impl PolymarketGammaRawHttpClient {
                 .unwrap_or_else(|| gamma_api_url().to_string())
                 .trim_end_matches('/')
                 .to_string(),
-            retry_manager: Arc::new(RetryManager::new(RetryConfig {
-                jitter_ms: 1_000,
-                operation_timeout_ms: None,
-                max_elapsed_ms: Some(180_000),
-                ..RetryConfig::default()
-            })),
+            retry_manager: http_retry_manager(RetryConfig::default().max_retries),
+            limit_tracked_refresh: false,
         })
     }
 
@@ -180,6 +189,11 @@ impl PolymarketGammaRawHttpClient {
                         let response = request();
                         async {
                             *retry_after.lock() = None;
+
+                            if self.limit_tracked_refresh {
+                                self.client.await_rate_limits(Some(&["gamma".into()])).await;
+                            }
+
                             let response = response.await.map_err(Error::from_http_client)?;
                             *retry_after.lock() = response
                                 .headers
@@ -415,11 +429,17 @@ pub(crate) fn parse_markets_with_transient(
     markets: &[GammaMarket],
     ts_init: UnixNanos,
 ) -> (Vec<InstrumentAny>, Vec<String>) {
+    // Parents outlive this batch; pointer keys keep distinct discovery snapshots separate
+    parse_markets_with_event_metadata(markets, ts_init, &mut AHashMap::new())
+}
+
+pub(crate) fn parse_markets_with_event_metadata(
+    markets: &[GammaMarket],
+    ts_init: UnixNanos,
+    event_metadata: &mut AHashMap<*const GammaEvent, Arc<Value>>,
+) -> (Vec<InstrumentAny>, Vec<String>) {
     let mut instruments = Vec::new();
     let mut transient = Vec::new();
-
-    // Parents outlive this batch; pointer keys keep distinct discovery snapshots separate
-    let mut event_metadata = AHashMap::new();
 
     for market in markets {
         if let Err(e) = validate_data_market_version(market.version.as_deref()) {
@@ -432,7 +452,7 @@ pub(crate) fn parse_markets_with_transient(
             continue;
         }
 
-        match parse_gamma_market_with_event_cache(market, &mut event_metadata) {
+        match parse_gamma_market_with_event_cache(market, event_metadata) {
             Ok(defs) => {
                 for def in defs {
                     match create_instrument_from_def(&def, ts_init) {
@@ -507,7 +527,7 @@ pub(crate) fn flatten_event_markets(events: Vec<GammaEvent>) -> Vec<GammaMarket>
 /// Wraps [`PolymarketGammaRawHttpClient`] with instrument parsing: fetch from
 /// the Gamma API and parse into Nautilus types. Stateless with respect to
 /// instrument storage; caching is handled by the instrument provider.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaHttpClient {
     inner: Arc<PolymarketGammaRawHttpClient>,
     clock: &'static AtomicTime,
@@ -563,6 +583,17 @@ impl PolymarketGammaHttpClient {
         &self.retry_manager
     }
 
+    pub(crate) fn with_http_max_retries(mut self, max_retries: u32) -> Self {
+        Arc::make_mut(&mut self.inner).retry_manager = http_retry_manager(max_retries);
+        self
+    }
+
+    pub(crate) fn for_tracked_refresh(&self) -> Self {
+        let mut client = self.clone();
+        Arc::make_mut(&mut client.inner).limit_tracked_refresh = true;
+        client
+    }
+
     /// Fetches markets from the Gamma API with the given base params, paginating automatically.
     async fn fetch_gamma_markets_paginated(
         &self,
@@ -576,7 +607,7 @@ impl PolymarketGammaHttpClient {
 
         let reducer = WindowedCollect::new(
             base_params.offset.unwrap_or(0) as usize,
-            base_params.max_markets.map(|value| value as usize),
+            gamma_markets_maximum(&base_params),
             GammaStop::CallerCapped,
         );
         let paginator = Paginator::new("Gamma market", protocol, reducer);
@@ -1095,6 +1126,24 @@ impl PolymarketGammaHttpClient {
     }
 }
 
+fn gamma_markets_maximum(params: &GetGammaMarketsParams) -> Option<usize> {
+    let caller_maximum = params.max_markets.map(|value| value as usize);
+
+    let condition_maximum = params.condition_ids.as_ref().map(|ids| {
+        let distinct = ids
+            .iter()
+            .map(|id| id.trim())
+            .collect::<AHashSet<_>>()
+            .len();
+        distinct.saturating_sub(params.offset.unwrap_or(0) as usize)
+    });
+
+    match (caller_maximum, condition_maximum) {
+        (Some(caller), Some(conditions)) => Some(caller.min(conditions)),
+        (caller, conditions) => caller.or(conditions),
+    }
+}
+
 fn enrich_markets(markets: &mut [GammaMarket]) {
     for market in markets {
         enrich_market_fee_schedule(market);
@@ -1193,7 +1242,7 @@ mod tests {
         let clob = PolymarketClobPublicClient::new(None, 20).unwrap();
         let data = PolymarketDataApiHttpClient::new(None, 20).unwrap();
 
-        for (id, version) in [(5931597, "v2"), (1557558, "v1")] {
+        for (id, version) in [(5_931_597, "v2"), (1_557_558, "v1")] {
             let markets = gamma
                 .request_markets_by_params(GetGammaMarketsParams {
                     id: Some(vec![id]),
@@ -1233,7 +1282,7 @@ mod tests {
             }
 
             let trades = data
-                .request_trade_ticks(
+                .request_trades(
                     instruments[0].id(),
                     &markets[0].condition_id,
                     definitions[0].token_id.as_str(),

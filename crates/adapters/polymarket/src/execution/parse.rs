@@ -33,7 +33,9 @@ use thiserror::Error;
 
 use crate::{
     common::{
-        consts::{DUST_SNAP_THRESHOLD_DEC, USDC_DECIMALS},
+        consts::{
+            DUST_SNAP_THRESHOLD_DEC, LOT_SIZE_SCALE, POLYMARKET_PRICE_PRECISION, USDC_DECIMALS,
+        },
         enums::{
             PolymarketEventType, PolymarketLiquiditySide, PolymarketOrderSide,
             PolymarketOrderStatus,
@@ -571,6 +573,159 @@ pub fn adjust_market_buy_amount(
     Ok(adjusted)
 }
 
+/// Upper bound on taker fee as a fraction of market-BUY notional.
+///
+/// The fraction is `fee_curve_rate(price) / price`. For exponent 1 that
+/// quantity falls as price rises, so `fee_rate` covers every fill below the signed cap, including
+/// a later smaller tick. Exponent 0 is unbounded as price falls, so the bound uses the current
+/// book tick, the lowest price that tick can match. Larger exponents are maximized on the finest
+/// representable price grid through the cap, with each sample rounded up.
+///
+/// # Errors
+///
+/// Returns an error if a fee input is negative, the exponent is not a whole number, the tick or
+/// cap is outside `(0, 1)`, or a calculation cannot be represented.
+pub(crate) fn market_buy_fee_fraction_bound(
+    fee_rate: Decimal,
+    fee_exponent: Decimal,
+    book_tick: Decimal,
+    cap: Decimal,
+) -> anyhow::Result<Decimal> {
+    anyhow::ensure!(fee_rate >= Decimal::ZERO, "fee rate must be non-negative");
+    anyhow::ensure!(
+        book_tick > Decimal::ZERO && book_tick < Decimal::ONE,
+        "book tick must be in (0, 1)"
+    );
+    anyhow::ensure!(
+        cap > Decimal::ZERO && cap < Decimal::ONE,
+        "market cap must be in (0, 1)"
+    );
+
+    let Some(exponent) = fee_exponent
+        .to_u64()
+        .filter(|_| fee_exponent.fract().is_zero())
+    else {
+        anyhow::bail!("fee exponent must be a non-negative whole number, was {fee_exponent}");
+    };
+
+    match exponent {
+        0 => fee_rate
+            .checked_div(book_tick)
+            .context("market-buy fee fraction overflow"),
+        1 => Ok(fee_rate),
+        _ => max_fee_fraction_on_price_grid(fee_rate, exponent, cap),
+    }
+}
+
+fn max_fee_fraction_on_price_grid(
+    fee_rate: Decimal,
+    exponent: u64,
+    cap: Decimal,
+) -> anyhow::Result<Decimal> {
+    if fee_rate.is_zero() {
+        return Ok(Decimal::ZERO);
+    }
+
+    let precision = u32::from(POLYMARKET_PRICE_PRECISION);
+    let step = Decimal::new(1, precision);
+
+    let (mut price, grid_cap) = if exponent == 2 {
+        // p * (1 - p)^2 peaks at 1/3, so only the ticks bracketing the capped peak can win
+        let peak_tick = (Decimal::ONE / Decimal::from(3)).trunc_with_scale(precision);
+
+        (
+            cap.trunc_with_scale(precision).min(peak_tick).max(step),
+            cap.min(peak_tick + step),
+        )
+    } else {
+        // Each tick above 0.5 has a lower mirror tick with at least as large a fee fraction
+        (step, cap.min(Decimal::new(5, 1)))
+    };
+
+    let mut max_fraction = Decimal::ZERO;
+
+    while price <= grid_cap {
+        let fraction = fee_notional_fraction(fee_rate, exponent, price)?
+            .round_dp_with_strategy(12, RoundingStrategy::AwayFromZero);
+
+        if fraction > max_fraction {
+            max_fraction = fraction;
+        }
+
+        price += step;
+    }
+
+    if cap > step && cap % step != Decimal::ZERO {
+        let fraction = fee_notional_fraction(fee_rate, exponent, cap)?
+            .round_dp_with_strategy(12, RoundingStrategy::AwayFromZero);
+
+        if fraction > max_fraction {
+            max_fraction = fraction;
+        }
+    }
+
+    Ok(max_fraction)
+}
+
+fn fee_notional_fraction(
+    fee_rate: Decimal,
+    exponent: u64,
+    price: Decimal,
+) -> anyhow::Result<Decimal> {
+    let complement = Decimal::ONE - price;
+    let curve = fee_curve_power(price * complement, exponent - 1);
+    (fee_rate * complement)
+        .checked_mul(curve)
+        .context("market-buy fee fraction overflow")
+}
+
+/// Shrinks a market-BUY principal so principal plus `fee_fraction` fits in `available`.
+///
+/// The result is truncated to the two decimal places the signed maker amount uses. Truncation
+/// is downward, so the signed amount cannot exceed the exact fit.
+///
+/// # Errors
+///
+/// Returns an error if amount or available collateral is non-positive, the fee fraction is
+/// negative, arithmetic overflows, or the signed amount truncates to zero.
+pub(crate) fn shrink_market_buy_principal(
+    amount: Decimal,
+    available: Decimal,
+    fee_fraction: Decimal,
+) -> anyhow::Result<Decimal> {
+    anyhow::ensure!(amount > Decimal::ZERO, "market-buy amount must be positive");
+    anyhow::ensure!(
+        available > Decimal::ZERO,
+        "market-buy available collateral must be positive"
+    );
+    anyhow::ensure!(
+        fee_fraction >= Decimal::ZERO,
+        "market-buy fee fraction must be non-negative"
+    );
+    let divisor = Decimal::ONE
+        .checked_add(fee_fraction)
+        .context("market-buy fee divisor overflow")?;
+    let total_cost = amount
+        .checked_mul(divisor)
+        .context("market-buy total cost overflow")?;
+
+    let raw = if available <= total_cost {
+        available
+            .checked_div(divisor)
+            .context("market-buy adjustment overflow")?
+    } else {
+        amount
+    };
+
+    let signed = raw.trunc_with_scale(LOT_SIZE_SCALE);
+    anyhow::ensure!(
+        !signed.is_zero(),
+        "market-buy principal {raw} pUSD truncates to zero at {LOT_SIZE_SCALE} decimal places"
+    );
+
+    Ok(signed)
+}
+
 /// Computes a pUSD commission using Polymarket's platform fee formula.
 ///
 /// `fee = C * feeRate * (p * (1 - p))^exponent`, paid only by takers.
@@ -626,7 +781,7 @@ fn fee_curve_rate(
 ) -> anyhow::Result<Decimal> {
     anyhow::ensure!(fee_rate >= Decimal::ZERO, "fee rate must be non-negative");
 
-    let Some(mut exponent) = fee_exponent
+    let Some(exponent) = fee_exponent
         .to_u64()
         .filter(|_| fee_exponent.fract().is_zero())
     else {
@@ -642,8 +797,14 @@ fn fee_curve_rate(
         return Ok(Decimal::ZERO);
     }
 
+    let curve = fee_curve_power(price * (Decimal::ONE - price), exponent);
+    fee_rate
+        .checked_mul(curve)
+        .context("fee curve calculation overflow")
+}
+
+fn fee_curve_power(mut base: Decimal, mut exponent: u64) -> Decimal {
     // Exponentiation by squaring bounds the loop by the exponent's bit length
-    let mut base = price * (Decimal::ONE - price);
     let mut curve = Decimal::ONE;
 
     while exponent > 0 {
@@ -655,9 +816,7 @@ fn fee_curve_rate(
         base *= base;
     }
 
-    fee_rate
-        .checked_mul(curve)
-        .context("fee curve calculation overflow")
+    curve
 }
 
 /// Sums `last_qty` across fills as a decimal.
@@ -1173,6 +1332,8 @@ mod tests {
 
     /// Reference computations for `adjust_market_buy_amount` follow the SDK
     /// formula:
+    ///
+    /// ```text
     ///   platform_fee_rate = fee_rate * (p * (1 - p))^exp
     ///   platform_fee     = (amount / p) * platform_fee_rate
     ///   total_cost       = amount + platform_fee + amount * builder_taker_fee_rate
@@ -1181,6 +1342,7 @@ mod tests {
     ///   else:
     ///     adjusted = amount
     ///   adjusted = trunc_with_scale(adjusted, USDC_DECIMALS)
+    /// ```
     #[rstest]
     fn test_adjust_market_buy_amount_balance_covers_returns_unchanged() {
         // amount=10, balance=20, price=0.5, fee_rate=0.04, exp=1, builder=0
@@ -1375,6 +1537,57 @@ mod tests {
         assert_eq!(adjusted.scale(), 6);
     }
 
+    #[rstest]
+    fn test_market_buy_fee_bound_signs_two_price_book_inside_balance() {
+        let fraction =
+            market_buy_fee_fraction_bound(dec!(0.07), dec!(1), dec!(0.01), dec!(0.80)).unwrap();
+        let signed = shrink_market_buy_principal(dec!(10), dec!(10), fraction).unwrap();
+        let reserved = shrink_market_buy_principal(dec!(10), dec!(8), fraction).unwrap();
+
+        assert_eq!(fraction, dec!(0.07));
+        assert_eq!(signed, dec!(9.34));
+        assert_eq!(reserved, dec!(7.47));
+        assert!(signed * (Decimal::ONE + fraction) <= dec!(10));
+        assert!(reserved * (Decimal::ONE + fraction) <= dec!(8));
+
+        let old_signed = dec!(9.86);
+        let old_cost = old_signed
+            + dec!(5) * dec!(0.07) * dec!(0.80)
+            + (old_signed - dec!(5)) * dec!(0.07) * dec!(0.20);
+        assert_eq!(old_cost, dec!(10.20804));
+
+        let first = dec!(5);
+        let rest = signed - first;
+        let signed_cost = signed + first * dec!(0.07) * dec!(0.80) + rest * dec!(0.07) * dec!(0.20);
+        assert_eq!(signed_cost, dec!(9.68076));
+    }
+
+    #[rstest]
+    fn test_market_buy_fee_bound_exponent_zero_uses_book_tick() {
+        let fraction =
+            market_buy_fee_fraction_bound(dec!(0.07), dec!(0), dec!(0.01), dec!(0.80)).unwrap();
+        let signed = shrink_market_buy_principal(dec!(10), dec!(10), fraction).unwrap();
+
+        assert_eq!(fraction, dec!(7));
+        assert_eq!(signed, dec!(1.25));
+    }
+
+    #[rstest]
+    #[case::cap_below_peak(dec!(2), dec!(0.20), dec!(0.00896))]
+    #[case::peak_below_cap(dec!(2), dec!(0.80), dec!(0.010370370293))]
+    #[case::off_grid_cap_at_peak(dec!(2), dec!(0.333333), dec!(0.010370370371))]
+    #[case::exponent_three(dec!(3), dec!(0.80), dec!(0.0024192))]
+    fn test_market_buy_fee_bound_covers_price_grid(
+        #[case] exponent: Decimal,
+        #[case] cap: Decimal,
+        #[case] expected: Decimal,
+    ) {
+        let fraction =
+            market_buy_fee_fraction_bound(dec!(0.07), exponent, dec!(0.01), cap).unwrap();
+
+        assert_eq!(fraction, expected);
+    }
+
     // SDK-ported parity tests for `adjust_market_buy_amount`. These mirror the
     // tests in `polymarket-rs-clob-client-v2`'s `clob/utilities.rs` so that any
     // drift from the reference SDK is caught locally.
@@ -1521,7 +1734,7 @@ mod tests {
             amount,
             price,
             dec!(0),
-            Decimal::from(0u32),
+            Decimal::from(0_u32),
             builder_rate,
         )
         .unwrap();
@@ -1560,19 +1773,19 @@ mod tests {
     #[rstest]
     fn test_parse_timestamp_ms() {
         let ts = parse_timestamp("1703875200000").unwrap();
-        assert_eq!(ts, UnixNanos::from(1_703_875_200_000_000_000u64));
+        assert_eq!(ts, UnixNanos::from(1_703_875_200_000_000_000_u64));
     }
 
     #[rstest]
     fn test_parse_timestamp_secs() {
         let ts = parse_timestamp("1703875200").unwrap();
-        assert_eq!(ts, UnixNanos::from(1_703_875_200_000_000_000u64));
+        assert_eq!(ts, UnixNanos::from(1_703_875_200_000_000_000_u64));
     }
 
     #[rstest]
     fn test_parse_timestamp_rfc3339() {
         let ts = parse_timestamp("2024-01-01T00:00:00Z").unwrap();
-        assert_eq!(ts, UnixNanos::from(1_704_067_200_000_000_000u64));
+        assert_eq!(ts, UnixNanos::from(1_704_067_200_000_000_000_u64));
     }
 
     #[rstest]
@@ -1608,7 +1821,7 @@ mod tests {
             None,
             4,
             6,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .unwrap();
 
@@ -1633,13 +1846,13 @@ mod tests {
         assert_eq!(report.filled_qty.precision, 6);
         assert_eq!(
             report.ts_accepted,
-            UnixNanos::from(1_703_875_200_000_000_000u64)
+            UnixNanos::from(1_703_875_200_000_000_000_u64)
         );
         assert_eq!(
             report.ts_last,
-            UnixNanos::from(1_703_875_200_000_000_000u64)
+            UnixNanos::from(1_703_875_200_000_000_000_u64)
         );
-        assert_eq!(report.ts_init, UnixNanos::from(1_000_000_000u64));
+        assert_eq!(report.ts_init, UnixNanos::from(1_000_000_000_u64));
         // Fixture has expiration=null which must surface as no expire_time.
         assert_eq!(report.expire_time, None);
     }
@@ -1669,7 +1882,7 @@ mod tests {
             None,
             4,
             6,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .unwrap();
 
@@ -1721,7 +1934,7 @@ mod tests {
             None,
             3,
             6,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .unwrap();
 
@@ -1771,7 +1984,7 @@ mod tests {
             None,
             3,
             6,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .unwrap();
 
@@ -1813,7 +2026,7 @@ mod tests {
             None,
             3,
             6,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .unwrap();
 
@@ -1830,7 +2043,7 @@ mod tests {
     #[case::garbage(Some("not-a-number"), None)]
     #[case::positive_seconds(
         Some("1735689600"),
-        Some(UnixNanos::from(1_735_689_600_000_000_000u64))
+        Some(UnixNanos::from(1_735_689_600_000_000_000_u64))
     )]
     fn test_parse_order_status_report_expiration(
         #[case] raw: Option<&str>,
@@ -1861,7 +2074,7 @@ mod tests {
             None,
             4,
             6,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .unwrap();
 
@@ -1992,9 +2205,9 @@ mod tests {
             Currency::pUSD(),
             // Large enough that the commission exceeds Money's fixed-point range, while the
             // Decimal arithmetic itself stays well inside its own limits
-            Decimal::from_i128_with_scale(100_000_000_000_000_000_000_000_000i128, 0),
+            Decimal::from_i128_with_scale(100_000_000_000_000_000_000_000_000_i128, 0),
             Decimal::ONE,
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         );
 
         assert!(
@@ -2024,7 +2237,7 @@ mod tests {
             currency,
             Decimal::ZERO,
             dec!(1),
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .expect("fixture commission is representable");
 
@@ -2057,7 +2270,7 @@ mod tests {
             currency,
             dec!(0.03),
             dec!(2),
-            UnixNanos::from(1_000_000_000u64),
+            UnixNanos::from(1_000_000_000_u64),
         )
         .expect("fixture commission is representable");
 
@@ -2109,7 +2322,7 @@ mod tests {
                 Currency::pUSD(),
                 field("fee_rate"),
                 dec!(1),
-                UnixNanos::from(1_000_000_000u64),
+                UnixNanos::from(1_000_000_000_u64),
             )
             .unwrap();
 
@@ -2131,7 +2344,7 @@ mod tests {
         let market = serde_json::from_str(&content).expect("Failed to parse test data");
         let defs = parse_gamma_market(&market).unwrap();
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
 
         assert_eq!(instrument_taker_fee(&instrument).unwrap(), dec!(0.03));
         assert_eq!(instrument_fee_exponent(&instrument).unwrap(), Decimal::ONE);
@@ -2505,12 +2718,12 @@ mod tests {
             // the same Result (Ok or Err) and equal Ok values.
             #[rstest]
             fn prop_adjust_market_buy_amount_is_deterministic(
-                amount_micros in 1u64..=1_000_000_000_000u64,
-                balance_micros in 1u64..=1_000_000_000_000u64,
-                price_milli in 1u32..=999u32,
-                fee_rate_bps in 0u32..=1_000u32,
-                exponent in 0u32..=3u32,
-                builder_bps in 0u32..=500u32,
+                amount_micros in 1_u64..=1_000_000_000_000_u64,
+                balance_micros in 1_u64..=1_000_000_000_000_u64,
+                price_milli in 1_u32..=999_u32,
+                fee_rate_bps in 0_u32..=1_000_u32,
+                exponent in 0_u32..=3_u32,
+                builder_bps in 0_u32..=500_u32,
             ) {
                 let amount = decimal_at_usdc_scale(amount_micros);
                 let balance = decimal_at_usdc_scale(balance_micros);
@@ -2533,11 +2746,11 @@ mod tests {
             // bails on valid inputs would fail this property.
             #[rstest]
             fn prop_adjust_market_buy_amount_non_binding_returns_amount(
-                amount_micros in 1u64..=1_000_000_000u64,
-                price_milli in 1u32..=999u32,
-                fee_rate_bps in 0u32..=1_000u32,
-                exponent in 0u32..=3u32,
-                builder_bps in 0u32..=500u32,
+                amount_micros in 1_u64..=1_000_000_000_u64,
+                price_milli in 1_u32..=999_u32,
+                fee_rate_bps in 0_u32..=1_000_u32,
+                exponent in 0_u32..=3_u32,
+                builder_bps in 0_u32..=500_u32,
             ) {
                 let amount = decimal_at_usdc_scale(amount_micros);
                 let price = Decimal::new(i64::from(price_milli), 3);
@@ -2568,12 +2781,12 @@ mod tests {
             // and total_cost(adjusted) MUST fit inside balance.
             #[rstest]
             fn prop_adjust_market_buy_amount_binding_shrinks_into_balance(
-                amount_micros in 1_000u64..=1_000_000_000u64,
-                price_milli in 10u32..=990u32,
-                fee_rate_bps in 0u32..=1_000u32,
-                exponent in 0u32..=3u32,
-                builder_bps in 0u32..=500u32,
-                fraction_thousandths in 100u32..=900u32,
+                amount_micros in 1_000_u64..=1_000_000_000_u64,
+                price_milli in 10_u32..=990_u32,
+                fee_rate_bps in 0_u32..=1_000_u32,
+                exponent in 0_u32..=3_u32,
+                builder_bps in 0_u32..=500_u32,
+                fraction_thousandths in 100_u32..=900_u32,
             ) {
                 let amount = decimal_at_usdc_scale(amount_micros);
                 let price = Decimal::new(i64::from(price_milli), 3);
@@ -2622,11 +2835,11 @@ mod tests {
             // pipeline), the result is rounded down to USDC scale, never up.
             #[rstest]
             fn prop_adjust_market_buy_amount_truncates_subusdc_precision(
-                amount_pico in 1_000_000u64..=1_000_000_000_000u64,
-                price_milli in 1u32..=999u32,
-                fee_rate_bps in 0u32..=1_000u32,
-                exponent in 0u32..=3u32,
-                builder_bps in 0u32..=500u32,
+                amount_pico in 1_000_000_u64..=1_000_000_000_000_u64,
+                price_milli in 1_u32..=999_u32,
+                fee_rate_bps in 0_u32..=1_000_u32,
+                exponent in 0_u32..=3_u32,
+                builder_bps in 0_u32..=500_u32,
             ) {
                 // Sample at 9 dp (pico-USDC) so amounts have 3 dp beyond the
                 // USDC on-chain scale.

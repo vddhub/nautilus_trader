@@ -6,9 +6,8 @@ The blockchain adapter ingests DeFi data from EVM chains and exposes it through 
 NautilusTrader data model. It also includes an execution client for locally signed Uniswap V3
 market swaps. The execution client is not production-ready. The adapter uses three backends:
 
-- HyperSync: high-throughput historical blocks and contract logs. See the
-  [Envio HyperSync docs](https://docs.envio.dev/docs/HyperSync/hypersync-usage) for query shape,
-  pagination, and tuning.
+- HyperSync: historical blocks and contract logs over the JSON API. See the
+  [Envio HyperSync docs](https://docs.envio.dev/docs/HyperSync/hypersync-usage) for the query format.
 - HTTP RPC: contract calls, Multicall reads, and final on-chain state hydration.
 - Postgres: optional durable cache state, pool metadata, decoded events, and snapshots.
 
@@ -54,26 +53,42 @@ Registered-only DEXes are omitted from command help and fail the relevant capabi
 
 ### Interface availability
 
-| Surface                               | Rust                                      | Python                     | CLI                                      |
-| ------------------------------------- | ----------------------------------------- | -------------------------- | ---------------------------------------- |
-| Data configuration and factory        | Public config and factory.                | Public config and factory. | -                                        |
-| Live data subscriptions               | Data-client subscription API.             | LiveNode data-client API.  | -                                        |
-| Block sync, discovery, and analysis   | Adapter services.                         | -                          | `sync-blocks`, `sync-dex`, and analysis. |
-| Stored snapshot loading               | Cache API.                                | `load_pool_snapshot`.      | -                                        |
-| Execution configuration               | Public config.                            | Configuration types only.  | -                                        |
-| Execution factory and order routing   | Public factory and client.                | -                          | -                                        |
-| Preflight, wrap, approve, and storage | Direct `BlockchainExecutionClient` calls. | -                          | -                                        |
+| Surface                               | Rust                                      | Python                     | CLI                                                             |
+| ------------------------------------- | ----------------------------------------- | -------------------------- | --------------------------------------------------------------- |
+| Data configuration and factory        | Public config and factory.                | Public config and factory. | -                                                               |
+| Live data subscriptions               | Data-client subscription API.             | LiveNode data-client API.  | -                                                               |
+| Block sync, discovery, and analysis   | Adapter services.                         | -                          | `sync-blocks`, `sync-dex`, `analyze-pool`, and `analyze-pools`. |
+| Stored snapshot loading               | Cache API.                                | `load_pool_snapshot`.      | -                                                               |
+| Execution configuration               | Public config.                            | Configuration types only.  | -                                                               |
+| Execution factory and order routing   | Public factory and client.                | -                          | -                                                               |
+| Preflight, wrap, approve, and storage | Direct `BlockchainExecutionClient` calls. | -                          | -                                                               |
 
 The Python module does not register or export `BlockchainExecutionClientFactory`, so Python
 LiveNode configuration cannot instantiate the execution client.
+
+#### Command-line tool
+
+The `nautilus-blockchain` binary provides block sync, pool discovery, and pool analysis. Build it
+with the `hypersync` feature:
+
+```bash
+cargo build -p nautilus-blockchain --features hypersync --bin nautilus-blockchain
+```
+
+Commands:
+
+- `sync-blocks`
+- `sync-dex`
+- `analyze-pool`
+- `analyze-pools`
 
 ### Examples
 
 Runnable data-client examples are available for both public language surfaces:
 
-- [Rust LiveNode data tester](../../crates/adapters/blockchain/examples/node_data_tester.rs).
-- [Python data tester](../../examples/live/blockchain/data_tester.py).
-- [Python LiveNode example](../../examples/live/blockchain/node_test.py).
+- [Rust LiveNode data tester](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/blockchain/examples/node_data_tester.rs).
+- [Python data tester](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/blockchain/data_tester.py).
+- [Python LiveNode example](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/blockchain/node_test.py).
 
 The repository does not provide a maintained runnable execution setup example. Build execution
 integrations in Rust and apply the constraints in [Execution](#execution).
@@ -150,8 +165,12 @@ processes sharing a store must use matching `defi` feature settings.
 
 - **Restore order**: Redis and Postgres persist full token definitions and each instrument's required
   currencies. Recovery restores definitions before decoding dependent instruments.
-- **Writes**: Redis and Postgres confirm instrument writes before the cache accepts or publishes them.
-  Persistent identity checks also cover legacy updates when the instrument is not loaded in memory.
+- **Writes**: Redis and Postgres attempt persistent currency identity checks before the cache accepts
+  instruments, including legacy updates when the instrument is not loaded in memory. Detected integrity
+  conflicts reject the operation. If an ordinary persistence failure prevents confirmation, including
+  exhausted concurrent-write retries, the cache logs the error and accepts valid in-memory changes without
+  persistent confirmation.
+  See the [cache persistence failure policy](../concepts/cache.md#persistence-failure-policy).
 - **Hard failures**: Missing definitions, inconsistent recorded currency dependencies, or conflicts
   in identity, precision, type, or ISO code fail the load. During startup, they fail cache recovery.
 - **Metadata changes**: Name or symbol changes for a registered contract warn and retain the first
@@ -576,11 +595,12 @@ chain and DEX before analysis to populate the `pool` and `token` tables.
 
 Use [Chain and DEX command support](#chain-and-dex-command-support) or the command help before
 starting a sync. `sync-dex` and `analyze-pool(s)` reject unsupported chain and DEX combinations
-before querying events, rather than returning an empty result.
+before querying events, rather than returning an empty result. Build the binary as described in
+[Command-line tool](#command-line-tool).
 
 ```bash
-./target/debug/nautilus blockchain sync-dex --help
-./target/debug/nautilus blockchain analyze-pools --help
+./target/debug/nautilus-blockchain sync-dex --help
+./target/debug/nautilus-blockchain analyze-pools --help
 ```
 
 ### Use checksummed pool addresses
@@ -635,11 +655,11 @@ writes only to the configured Postgres cache.
 - `RPC_HTTP_URL` points to an Arbitrum RPC provider that can serve the target block.
 - `POOL_ADDRESS` contains an EIP-55 checksummed PancakeSwap V3 pool address.
 
-### Start the local services and build the CLI
+### Start the local services and build `nautilus-blockchain`
 
 ```bash
 make init-services
-cargo build -p nautilus-cli --features defi --bin nautilus
+cargo build -p nautilus-blockchain --features hypersync --bin nautilus-blockchain
 ```
 
 ### Discover pools
@@ -647,7 +667,7 @@ cargo build -p nautilus-cli --features defi --bin nautilus
 Run discovery immediately before analysis when the local database has been reset:
 
 ```bash
-./target/debug/nautilus blockchain sync-dex \
+./target/debug/nautilus-blockchain sync-dex \
     --chain arbitrum \
     --dex PancakeSwapV3 \
     --rpc-url "$RPC_HTTP_URL" \
@@ -663,7 +683,7 @@ Run discovery immediately before analysis when the local database has been reset
 Keep concurrency at one for this validation run:
 
 ```bash
-./target/debug/nautilus blockchain analyze-pools \
+./target/debug/nautilus-blockchain analyze-pools \
     --chain arbitrum \
     --dex PancakeSwapV3 \
     --address "$POOL_ADDRESS" \
@@ -1046,7 +1066,7 @@ At most one transaction can be in flight across wraps, approvals, and swaps:
 - After signing, the slot stays claimed through persistence, broadcast, finality, and required
   order-event persistence.
 - A persistence error keeps the slot claimed because Postgres may have committed before the client
-  lost the acknowledgement.
+  lost the acknowledgement. A reconnect releases the slot if the durable intent is still `prepared`.
 - Cancelling an operation during persistence or broadcast does not release the slot and admit a new
   transaction.
 
@@ -1191,14 +1211,17 @@ durable.
 
 On connect, the client reloads the active signer intent before enabling new signing:
 
-- An unsigned `prepared` intent becomes `recoverable` and inactive.
+- A legacy `recoverable` intent that still has signed bytes fails connect first, rather than releasing
+  its nonce.
+- With no active intent, the client releases any local in-flight slot left by an earlier failure,
+  such as a terminal marker whose commit acknowledgement was lost.
+- An unsigned `prepared` intent becomes `recoverable` and inactive. After that transition commits,
+  the client releases its local in-flight slot.
 - A `signed` intent remains active and keeps its nonce reserved. Connect fails until an explicit
   recovery decision is available.
 - A durable `broadcast` intent may resend only the exact authenticated stored bytes, and only after
   the three-source rebroadcast checks pass. Later states restore the local in-flight slot and
   observe the current hash without another send.
-- A legacy `recoverable` intent that still has signed bytes also fails connect rather than releasing
-  its nonce.
 - A restored wrap or approve revalidates destination, calldata, and value, including a same-nonce
   replacement, then reruns its live postcondition before reporting success.
 - A swap also requires its order, instrument, and pool to be restored in the engine cache. Missing

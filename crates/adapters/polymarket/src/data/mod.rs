@@ -23,6 +23,7 @@ mod lifecycle;
 mod requests;
 mod runtime;
 mod subscriptions;
+mod tick_recovery;
 
 #[cfg(test)]
 mod test_logging;
@@ -38,7 +39,7 @@ use std::{
 
 use dashmap::DashMap;
 use nautilus_common::{
-    cache::InstrumentLookupError,
+    cache::{CacheView, InstrumentLookupError},
     clients::{DataClient, execute_instrument_subscriptions},
     live::{dst::time::Instant, runner::get_data_event_sender, sender::EventSender},
     messages::{
@@ -108,7 +109,7 @@ pub(super) const NEW_MARKET_EMPTY_RECHECK_DELAY: Duration = Duration::from_milli
 
 /// Polymarket data client for live market data streaming.
 ///
-/// Integrates with the Nautilus DataEngine to provide:
+/// Integrates with the Nautilus `DataEngine` to provide:
 /// - Real-time order book snapshots and deltas via WebSocket
 /// - Quote ticks synthesized from book data
 /// - Trade ticks from last trade price messages
@@ -126,6 +127,7 @@ pub struct PolymarketDataClient {
     cancellation_token: CancellationToken,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
+    pub(crate) cache: Option<CacheView>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     subscriptions: DataSubscriptions,
     instrument_update_state: Arc<Mutex<InstrumentUpdateState>>,
@@ -142,6 +144,8 @@ pub struct PolymarketDataClient {
     polybolt_credential: Option<Credential>,
     proxy_url: Option<ProxyUrl>,
     reset_pending: bool,
+    // A reset discards live ticks, so the next bootstrap must not replay the original provider load
+    reload_instruments: bool,
     shutdown_errors: Vec<String>,
 }
 
@@ -194,6 +198,7 @@ impl PolymarketDataClient {
             .with_connect_timeout(config.ws_timeout_secs)
             .with_socket_factory(socket_factory.clone());
         let polybolt_socket_control = Some(socket_factory.control(POLYBOLT_STREAMS_ENDPOINT));
+        let gamma_client = gamma_client.with_http_max_retries(config.gamma_http_max_retries);
         let provider =
             PolymarketInstrumentProvider::new(gamma_client, config.instrument_config.clone())?;
         let configured_fetch_max_concurrency = config.new_market_fetch_max_concurrency;
@@ -245,9 +250,10 @@ impl PolymarketDataClient {
             cancellation_token,
             tasks,
             data_sender,
+            cache: None,
             instruments,
+            instrument_update_state: subscriptions.instrument_update_state.clone(),
             subscriptions,
-            instrument_update_state: Arc::new(Mutex::new(InstrumentUpdateState::default())),
             resolve_poll_watchlist,
             resolve_watch_apply_mutex,
             pending_resolutions: Arc::new(DashMap::new()),
@@ -272,6 +278,7 @@ impl PolymarketDataClient {
             polybolt_credential,
             proxy_url,
             reset_pending: false,
+            reload_instruments: false,
             shutdown_errors: Vec::new(),
         })
     }
@@ -292,26 +299,6 @@ impl PolymarketDataClient {
     #[must_use]
     pub fn provider(&self) -> &PolymarketInstrumentProvider {
         &self.provider
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clob_public_client(&self) -> &PolymarketClobPublicClient {
-        &self.clob_public_client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn data_api_client(&self) -> &PolymarketDataApiHttpClient {
-        &self.data_api_client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ws_client(&self) -> &PolymarketMarketConnectionPool {
-        &self.ws_client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn polybolt_feed(&self) -> &PolymarketPolyBoltFeed {
-        &self.polybolt_feed
     }
 
     /// Adds an instrument filter on the underlying provider.
@@ -851,5 +838,28 @@ where
 {
     if let Err(e) = tasks.spawn(future) {
         log::debug!("Skipping Polymarket data task after shutdown began: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl PolymarketDataClient {
+        pub(crate) fn clob_public_client(&self) -> &PolymarketClobPublicClient {
+            &self.clob_public_client
+        }
+
+        pub(crate) fn data_api_client(&self) -> &PolymarketDataApiHttpClient {
+            &self.data_api_client
+        }
+
+        pub(crate) fn ws_client(&self) -> &PolymarketMarketConnectionPool {
+            &self.ws_client
+        }
+
+        pub(crate) fn polybolt_feed(&self) -> &PolymarketPolyBoltFeed {
+            &self.polybolt_feed
+        }
     }
 }

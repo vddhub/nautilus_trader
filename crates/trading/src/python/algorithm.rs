@@ -204,6 +204,11 @@ impl PyExecutionAlgorithm {
         inner.core.actor.config.log_commands = log_commands;
     }
 
+    /// Updates the runtime `use_hyphens_in_client_order_ids` setting.
+    pub fn set_use_hyphens_in_client_order_ids(&mut self, use_hyphens: Option<bool>) {
+        self.inner_mut().core.config.use_hyphens_in_client_order_ids = use_hyphens;
+    }
+
     /// Returns the execution algorithm ID.
     #[must_use]
     pub fn exec_algorithm_id(&self) -> ExecAlgorithmId {
@@ -1205,6 +1210,7 @@ impl PyExecutionAlgorithm {
         client_id: Option<ClientId>,
     ) -> PyResult<()> {
         let order = pyobject_to_order_any(py, order)?;
+        let order = self.resolve_order(order)?;
         ExecutionAlgorithm::submit_order(self, order, position_id, client_id).map_err(|e| {
             if e.downcast_ref::<EmulatedOrderSubmissionError>().is_some() {
                 to_pyvalue_err(e)
@@ -1444,6 +1450,12 @@ impl PyExecutionAlgorithm {
             self.set_log_commands(log_commands);
         }
 
+        if let Ok(use_hyphens) = config.getattr("use_hyphens_in_client_order_ids")
+            && let Ok(use_hyphens) = use_hyphens.extract::<Option<bool>>()
+        {
+            self.set_use_hyphens_in_client_order_ids(use_hyphens);
+        }
+
         Ok(has_id)
     }
 
@@ -1483,6 +1495,7 @@ impl ExecutionAlgorithmConfig {
     #[new]
     #[pyo3(signature = (
         exec_algorithm_id=None,
+        use_hyphens_in_client_order_ids=None,
         log_events=true,
         log_commands=true,
         **_kwargs
@@ -1490,6 +1503,7 @@ impl ExecutionAlgorithmConfig {
     fn py_new(
         #[gen_stub(override_type(type_repr = "model.ExecAlgorithmId | str | None"))]
         exec_algorithm_id: Option<&Bound<'_, PyAny>>,
+        use_hyphens_in_client_order_ids: Option<bool>,
         log_events: bool,
         log_commands: bool,
         _kwargs: Option<&Bound<'_, PyDict>>,
@@ -1509,12 +1523,18 @@ impl ExecutionAlgorithmConfig {
             exec_algorithm_id,
             log_events,
             log_commands,
+            use_hyphens_in_client_order_ids,
         })
     }
 
     #[getter]
     fn exec_algorithm_id(&self) -> Option<ExecAlgorithmId> {
         self.exec_algorithm_id
+    }
+
+    #[getter]
+    fn use_hyphens_in_client_order_ids(&self) -> Option<bool> {
+        self.use_hyphens_in_client_order_ids
     }
 
     #[getter]
@@ -1601,7 +1621,39 @@ fn py_config_to_json(config: &Bound<'_, PyAny>) -> PyResult<HashMap<String, serd
         }
     }
 
+    let field = "use_hyphens_in_client_order_ids";
+    if let Ok(value) = config.getattr(field)
+        && accepts_config_keyword(config, field)?
+    {
+        config_dict.set_item(field, value)?;
+    }
+
     py_dict_to_json(&config_dict)
+}
+
+fn accepts_config_keyword(config: &Bound<'_, PyAny>, field: &str) -> PyResult<bool> {
+    let py = config.py();
+    let inspect = py.import("inspect")?;
+    let config_type = config.get_type();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(field, py.None())?;
+
+    for name in ["__new__", "__init__"] {
+        let constructor = config_type.getattr(name)?;
+
+        let Ok(signature) = inspect.call_method1("signature", (constructor,)) else {
+            return Ok(false);
+        };
+
+        if signature
+            .call_method("bind_partial", (), Some(&kwargs))
+            .is_err()
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 fn py_dict_to_json(config: &Bound<'_, PyDict>) -> PyResult<HashMap<String, serde_json::Value>> {
@@ -1629,8 +1681,8 @@ mod tests {
         cache::Cache,
         clock::{Clock, VirtualClock},
         logging::{
-            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-            take_shutdown_on_error_trigger,
+            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+            take_shutdown_on_error_trigger, writer::FileWriterConfig,
         },
         messages::{
             execution::TradingCommand,
@@ -2071,8 +2123,8 @@ class OrderListTracker:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {
@@ -2640,6 +2692,109 @@ class CallbackAlgorithm:
         });
     }
 
+    #[rstest]
+    fn test_submit_order_after_modify_in_place_submits_current_values(
+        registered_algorithm: PyExecutionAlgorithm,
+        #[values(true, false)] in_cache: bool,
+    ) {
+        Python::attach(|py| {
+            let cache = registered_algorithm.cache_rc();
+            let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+                get_typed_into_message_saving_handler(None);
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::risk_engine_queue_execute(),
+                handler,
+            );
+            let order = OrderTestBuilder::new(OrderType::StopLimit)
+                .trader_id(TraderId::from("TRADER-001"))
+                .strategy_id(StrategyId::from("S-SUBMIT-001"))
+                .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-001"))
+                .quantity(Quantity::from(123))
+                .price(Price::from("1.23456"))
+                .trigger_price(Price::from("1.23400"))
+                .build();
+            let argument =
+                nautilus_model::python::orders::order_any_to_pyobject(py, order.clone()).unwrap();
+            let new_qty = Quantity::from(100);
+            let new_price = Price::from("1.23500");
+            let new_trigger_price = Price::from("1.23450");
+
+            if in_cache {
+                cache
+                    .borrow_mut()
+                    .add_order(order.clone(), None, None, false)
+                    .unwrap();
+            }
+
+            let instance = Py::new(py, registered_algorithm).unwrap();
+
+            if in_cache {
+                instance
+                    .call_method1(
+                        py,
+                        "modify_order_in_place",
+                        (
+                            argument.clone_ref(py),
+                            new_qty,
+                            new_price,
+                            new_trigger_price,
+                        ),
+                    )
+                    .unwrap();
+            }
+
+            instance
+                .call_method1(py, "submit_order", (argument.clone_ref(py),))
+                .unwrap();
+
+            let cached = cache
+                .borrow()
+                .order_owned(&order.client_order_id())
+                .unwrap();
+            let commands = messages.get_messages();
+            let [TradingCommand::SubmitOrder(command)] = commands.as_slice() else {
+                panic!("Expected exactly one SubmitOrder command, was {commands:?}");
+            };
+            let (expected_qty, expected_price, expected_trigger_price) = if in_cache {
+                (new_qty, new_price, new_trigger_price)
+            } else {
+                (
+                    Quantity::from(123),
+                    Price::from("1.23456"),
+                    Price::from("1.23400"),
+                )
+            };
+
+            assert_eq!(command.client_order_id, order.client_order_id());
+            assert_eq!(command.order_init.order_type, OrderType::StopLimit);
+            assert_eq!(command.order_init.quantity, expected_qty);
+            assert_eq!(command.order_init.price, Some(expected_price));
+            assert_eq!(
+                command.order_init.trigger_price,
+                Some(expected_trigger_price)
+            );
+            assert_eq!(cached.status(), OrderStatus::Initialized);
+            assert_eq!(cached.quantity(), expected_qty);
+            assert_eq!(cached.price(), Some(expected_price));
+            assert_eq!(cached.trigger_price(), Some(expected_trigger_price));
+
+            if in_cache {
+                assert_eq!(cached.events().len(), 2);
+            } else {
+                assert_eq!(
+                    serde_json::to_value(&cached).unwrap(),
+                    serde_json::to_value(&order).unwrap()
+                );
+            }
+
+            let retained = pyobject_to_order_any(py, argument).unwrap();
+            assert_eq!(retained.quantity(), order.quantity());
+            assert_eq!(retained.price(), order.price());
+            assert_eq!(retained.trigger_price(), order.trigger_price());
+        });
+    }
+
     #[fixture]
     fn registered_algorithm() -> PyExecutionAlgorithm {
         Python::initialize();
@@ -2659,8 +2814,8 @@ class CallbackAlgorithm:
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {

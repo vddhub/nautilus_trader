@@ -353,8 +353,8 @@ fn test_new_initializes_clean_state() {
     assert!(strategy.vpin.is_none());
     assert!(strategy.signed_vpin.is_none());
     assert!(strategy.last_close.is_none());
-    assert_eq!(strategy.bucket_buy_volume, 0.0);
-    assert_eq!(strategy.bucket_sell_volume, 0.0);
+    assert_eq!(strategy.bucket_buy_volume, dec!(0));
+    assert_eq!(strategy.bucket_sell_volume, dec!(0));
     assert!(!strategy.exit_cooldown);
     assert!(strategy.entry_order_id.is_none());
     assert!(strategy.exit_order_ids.is_empty());
@@ -381,20 +381,19 @@ fn test_config_defaults() {
 }
 
 #[rstest]
-fn test_buyer_aggressor_adds_to_buy_volume() {
+#[case("5.0", dec!(5))]
+#[cfg_attr(feature = "defi", case("5.00000000000000001", dec!(5.00000000000000001)))]
+#[cfg_attr(feature = "defi", case("5.000000000000000001", dec!(5.000000000000000001)))]
+fn test_buyer_aggressor_adds_to_buy_volume(
+    #[case] size: &str,
+    #[case] expected: rust_decimal::Decimal,
+) {
     let mut strategy = create_strategy(InstrumentId::from("PF_XBTUSD.KRAKEN"));
+    let tick = trade(strategy.config.instrument_id, size, AggressorSide::Buy, 1);
+    strategy.on_trade(&tick).unwrap();
 
-    strategy
-        .on_trade(&trade(
-            strategy.config.instrument_id,
-            "5.0",
-            AggressorSide::Buy,
-            1,
-        ))
-        .unwrap();
-
-    assert_eq!(strategy.bucket_buy_volume, 5.0);
-    assert_eq!(strategy.bucket_sell_volume, 0.0);
+    assert_eq!(strategy.bucket_buy_volume, expected);
+    assert_eq!(strategy.bucket_sell_volume, dec!(0));
 }
 
 #[rstest]
@@ -410,8 +409,8 @@ fn test_seller_aggressor_adds_to_sell_volume() {
         ))
         .unwrap();
 
-    assert_eq!(strategy.bucket_buy_volume, 0.0);
-    assert_eq!(strategy.bucket_sell_volume, 7.0);
+    assert_eq!(strategy.bucket_buy_volume, dec!(0));
+    assert_eq!(strategy.bucket_sell_volume, dec!(7));
 }
 
 #[rstest]
@@ -427,38 +426,49 @@ fn test_no_aggressor_is_ignored() {
         ))
         .unwrap();
 
-    assert_eq!(strategy.bucket_buy_volume, 0.0);
-    assert_eq!(strategy.bucket_sell_volume, 0.0);
+    assert_eq!(strategy.bucket_buy_volume, dec!(0));
+    assert_eq!(strategy.bucket_sell_volume, dec!(0));
 }
 
 #[rstest]
-fn test_first_bar_records_close_but_not_return() {
-    let mut strategy = create_strategy(InstrumentId::from("PF_XBTUSD.KRAKEN"));
-    register_strategy(&mut strategy);
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    cache
-        .borrow_mut()
-        .add_instrument(InstrumentAny::CryptoPerpetual(pf_xbtusd()))
-        .unwrap();
-
-    let bt = bar_type(strategy.config.instrument_id);
-    strategy.on_bar(&bar(bt, "30000.0", 0)).unwrap();
-
-    assert_eq!(strategy.last_close, Some(30000.0));
-    assert_eq!(strategy.returns.len(), 0);
-}
-
-#[rstest]
-fn test_second_bar_appends_log_return() {
+#[case("30000.0")]
+#[cfg_attr(feature = "defi", case("30000.000000000000000001"))]
+fn test_first_bar_records_close_but_not_return(#[case] price: &str) {
     let mut strategy = create_strategy(InstrumentId::from("PF_XBTUSD.KRAKEN"));
     register_strategy(&mut strategy);
 
     let bt = bar_type(strategy.config.instrument_id);
-    strategy.on_bar(&bar(bt, "30000.0", 0)).unwrap();
-    strategy.on_bar(&bar(bt, "33000.0", 1)).unwrap();
+    strategy.on_bar(&bar(bt, price, 0)).unwrap();
+
+    assert_eq!(strategy.last_close, Some(Price::from(price)));
+    assert!(strategy.returns.is_empty());
+}
+
+#[rstest]
+#[case("30000.0", "33000.0", None, 1.1)]
+#[case("0.001", "0.011", Some(2), 11.0)]
+#[cfg_attr(feature = "defi", case("1.000000000000000000", "2.00", None, 2.0))]
+fn test_second_bar_appends_log_return(
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] display_precision: Option<u8>,
+    #[case] ratio: f64,
+) {
+    let mut strategy = create_strategy(InstrumentId::from("PF_XBTUSD.KRAKEN"));
+    register_strategy(&mut strategy);
+
+    let bt = bar_type(strategy.config.instrument_id);
+    for (ts, close) in [(0, first), (1, second)] {
+        let mut bar = bar(bt, close, ts);
+        if let Some(precision) = display_precision {
+            bar.close.precision = precision;
+        }
+
+        strategy.on_bar(&bar).unwrap();
+    }
 
     assert_eq!(strategy.returns.len(), 1);
-    let expected = (33000.0_f64 / 30000.0_f64).ln();
+    let expected = ratio.ln();
     assert!((strategy.returns[0] - expected).abs() < 1e-9);
 }
 
@@ -504,8 +514,8 @@ fn test_bar_finalizes_bucket_and_resets_accumulators() {
     assert!((strategy.abs_imbalances[0] - 0.4).abs() < 1e-9);
     assert_eq!(strategy.signed_imbalances.len(), 1);
     assert!((strategy.signed_imbalances[0] - 0.4).abs() < 1e-9);
-    assert_eq!(strategy.bucket_buy_volume, 0.0);
-    assert_eq!(strategy.bucket_sell_volume, 0.0);
+    assert_eq!(strategy.bucket_buy_volume, dec!(0));
+    assert_eq!(strategy.bucket_sell_volume, dec!(0));
 }
 
 #[rstest]
@@ -635,9 +645,9 @@ fn test_on_reset_clears_all_state() {
     strategy.returns.push_back(0.01);
     strategy.abs_imbalances.push_back(0.4);
     strategy.signed_imbalances.push_back(-0.3);
-    strategy.last_close = Some(30000.0);
-    strategy.bucket_buy_volume = 1.0;
-    strategy.bucket_sell_volume = 2.0;
+    strategy.last_close = Some(Price::from("30000.0"));
+    strategy.bucket_buy_volume = dec!(1);
+    strategy.bucket_sell_volume = dec!(2);
     strategy.hurst = Some(0.6);
     strategy.vpin = Some(0.4);
     strategy.signed_vpin = Some(0.4);
@@ -652,8 +662,8 @@ fn test_on_reset_clears_all_state() {
     assert!(strategy.abs_imbalances.is_empty());
     assert!(strategy.signed_imbalances.is_empty());
     assert!(strategy.last_close.is_none());
-    assert_eq!(strategy.bucket_buy_volume, 0.0);
-    assert_eq!(strategy.bucket_sell_volume, 0.0);
+    assert_eq!(strategy.bucket_buy_volume, dec!(0));
+    assert_eq!(strategy.bucket_sell_volume, dec!(0));
     assert!(strategy.hurst.is_none());
     assert!(strategy.vpin.is_none());
     assert!(strategy.signed_vpin.is_none());
@@ -664,7 +674,7 @@ fn test_on_reset_clears_all_state() {
 }
 
 #[rstest]
-fn test_entry_submission_error_releases_latch_and_allows_retry() {
+fn test_entry_persistence_failure_keeps_latch_and_dispatch() {
     let instrument_id = InstrumentId::from("PF_XBTUSD.KRAKEN");
     let (database, database_control) = FailNthAddOrderDatabase::create();
     let cache = Rc::new(RefCell::new(Cache::new(None, Some(Box::new(database)))));
@@ -674,25 +684,22 @@ fn test_entry_submission_error_releases_latch_and_allows_retry() {
     let risk_commands = capture_risk_commands();
     database_control.set_fail_add_order_on(Some(1));
 
-    let error = strategy.on_quote(&quote(instrument_id, 1)).unwrap_err();
-
-    assert_eq!(error.to_string(), "test add order failure");
-    assert!(strategy.entry_order_id.is_none());
-    assert!(submitted_order_ids(&risk_commands).is_empty());
+    strategy.on_quote(&quote(instrument_id, 1)).unwrap();
+    let entry_id = strategy.entry_order_id.unwrap();
 
     database_control.set_fail_add_order_on(None);
     strategy.on_quote(&quote(instrument_id, 2)).unwrap();
 
-    let retry_id = strategy.entry_order_id.unwrap();
-    assert_eq!(submitted_order_ids(&risk_commands), vec![retry_id]);
+    assert_eq!(strategy.entry_order_id, Some(entry_id));
+    assert_eq!(submitted_order_ids(&risk_commands), vec![entry_id]);
     let cache = cache.borrow();
-    let order = cache.order(&retry_id).unwrap();
+    let order = cache.order(&entry_id).unwrap();
     assert_eq!(order.order_side(), OrderSide::Buy);
     assert_eq!(order.quantity(), Quantity::from("0.01"));
 }
 
 #[rstest]
-fn test_close_submission_error_releases_failed_latch_and_allows_retry() {
+fn test_close_persistence_failure_keeps_latch_and_dispatch() {
     let instrument_id = InstrumentId::from("PF_XBTUSD.KRAKEN");
     let (database, database_control) = FailNthAddOrderDatabase::create();
     let cache = Rc::new(RefCell::new(Cache::new(None, Some(Box::new(database)))));
@@ -704,14 +711,10 @@ fn test_close_submission_error_releases_failed_latch_and_allows_retry() {
     let risk_commands = capture_risk_commands();
     database_control.set_fail_add_order_on(Some(1));
 
-    let error = strategy
+    strategy
         .on_quote(&quote(instrument_id, 61_000_000_000))
-        .unwrap_err();
-
-    assert_eq!(error.to_string(), "test add order failure");
-    assert!(strategy.exit_order_ids.is_empty());
-    assert!(strategy.exit_cooldown);
-    assert!(submitted_order_ids(&risk_commands).is_empty());
+        .unwrap();
+    let first_ids = submitted_order_ids(&risk_commands);
 
     database_control.set_fail_add_order_on(None);
     strategy
@@ -719,7 +722,9 @@ fn test_close_submission_error_releases_failed_latch_and_allows_retry() {
         .unwrap();
 
     let submitted_ids = submitted_order_ids(&risk_commands);
+    assert_eq!(submitted_ids, first_ids);
     assert_eq!(submitted_ids.len(), 1);
+    assert!(strategy.exit_cooldown);
     assert!(strategy.exit_order_ids.contains(&submitted_ids[0]));
     assert_eq!(strategy.exit_order_ids.len(), 1);
     let cache = cache.borrow();
@@ -730,7 +735,7 @@ fn test_close_submission_error_releases_failed_latch_and_allows_retry() {
 }
 
 #[rstest]
-fn test_close_submission_error_preserves_successful_exit_ids() {
+fn test_close_persistence_failure_preserves_all_exit_ids() {
     let instrument_id = InstrumentId::from("PF_XBTUSD.KRAKEN");
     let (database, database_control) = FailNthAddOrderDatabase::create();
     let cache = Rc::new(RefCell::new(Cache::new(None, Some(Box::new(database)))));
@@ -743,18 +748,23 @@ fn test_close_submission_error_preserves_successful_exit_ids() {
     let risk_commands = capture_risk_commands();
     database_control.set_fail_add_order_on(Some(2));
 
-    let error = strategy
+    strategy
         .on_quote(&quote(instrument_id, 61_000_000_000))
-        .unwrap_err();
+        .unwrap();
 
     let submitted_ids = submitted_order_ids(&risk_commands);
-    assert_eq!(error.to_string(), "test add order failure");
-    assert_eq!(submitted_ids.len(), 1);
-    assert_eq!(strategy.exit_order_ids.len(), 1);
-    assert!(strategy.exit_order_ids.contains(&submitted_ids[0]));
+    assert_eq!(submitted_ids.len(), 2);
+    assert_eq!(strategy.exit_order_ids.len(), 2);
+    assert_eq!(
+        strategy.exit_order_ids,
+        submitted_ids
+            .iter()
+            .copied()
+            .collect::<ahash::AHashSet<_>>()
+    );
     assert!(strategy.exit_cooldown);
 
-    let successful_position_id = {
+    let closing_position_id = {
         let messages = risk_commands.get_messages();
 
         let TradingCommand::SubmitOrder(command) = &messages[0] else {
@@ -769,7 +779,7 @@ fn test_close_submission_error_preserves_successful_exit_ids() {
         .strategy_id(strategy.core.strategy_id().unwrap())
         .instrument_id(instrument_id)
         .client_order_id(submitted_ids[0])
-        .position_id(successful_position_id)
+        .position_id(closing_position_id)
         .trade_id(TradeId::from("T-CLOSE-PARTIAL"))
         .order_side(OrderSide::Sell)
         .last_qty(Quantity::from("0.01"))
@@ -779,7 +789,7 @@ fn test_close_submission_error_preserves_successful_exit_ids() {
         .build();
     let closed_position = cache
         .borrow_mut()
-        .update_position_from_fill(successful_position_id, &closing_fill)
+        .update_position_from_fill(closing_position_id, &closing_fill)
         .unwrap();
     let closed_event = PositionClosed::create(
         &closed_position,
@@ -794,14 +804,14 @@ fn test_close_submission_error_preserves_successful_exit_ids() {
         .on_quote(&quote(instrument_id, 62_000_000_000))
         .unwrap();
 
-    let retry_ids = submitted_order_ids(&risk_commands);
+    let submitted_ids_after = submitted_order_ids(&risk_commands);
     assert_eq!(strategy.position_opened_ns, Some(UnixNanos::from(0)));
-    assert_eq!(retry_ids.len(), 2);
+    assert_eq!(submitted_ids_after, submitted_ids);
     assert_eq!(strategy.exit_order_ids.len(), 1);
     assert!(!strategy.exit_order_ids.contains(&submitted_ids[0]));
-    assert!(strategy.exit_order_ids.contains(&retry_ids[1]));
+    assert!(strategy.exit_order_ids.contains(&submitted_ids_after[1]));
     let cache = cache.borrow();
-    let order = cache.order(&retry_ids[1]).unwrap();
+    let order = cache.order(&submitted_ids_after[1]).unwrap();
     assert_eq!(order.order_side(), OrderSide::Sell);
     assert!(order.is_reduce_only());
 }

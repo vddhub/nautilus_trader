@@ -20,7 +20,7 @@
 //! and system control messages.
 
 use nautilus_model::{
-    data::Data,
+    data::{CustomData, Data},
     events::{
         AccountState, OrderAcceptedBatch, OrderCanceledBatch, OrderEventAny, OrderSubmittedBatch,
     },
@@ -57,14 +57,14 @@ pub enum DataEvent {
 }
 
 /// System command variants routed to a live node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum SystemCommand {
     #[strum(transparent)]
     ReconnectSocket(system::ReconnectSocket),
 }
 
 /// System event variants routed to a live node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub enum SystemEvent {
     #[strum(transparent)]
     SocketState(system::SocketStateChange),
@@ -86,6 +86,8 @@ pub enum ExecutionEvent {
     Report(ExecutionReport),
     #[strum(transparent)]
     Account(AccountState),
+    /// Custom data published on the bus, such as venue account operations.
+    Data(CustomData),
 }
 
 #[cfg(test)]

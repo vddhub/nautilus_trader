@@ -20,7 +20,7 @@
 //! unique identification, and coordinates with system engines.
 
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{OnceCell, RefCell, RefMut},
     fmt::Debug,
     rc::Rc,
 };
@@ -39,7 +39,7 @@ use nautilus_common::{
     component::{
         Component, component_state, deregister_component, dispose_component,
         register_component_actor, release_component_subscriptions, reset_component,
-        start_component, stop_component,
+        start_component, stop_component, with_component_registry,
     },
     enums::{ComponentState, ComponentTrigger, Environment},
     logging::RECV,
@@ -75,15 +75,21 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrategyCommand {
     ExitMarket,
 }
 
 type ExecutionAlgorithmSubscriptionFn = Box<dyn FnMut() -> anyhow::Result<()>>;
 type PersistedComponentState = IndexMap<String, Vec<u8>>;
+type BacktestResetFn = fn(Ustr) -> anyhow::Result<()>;
 type ComponentStateLoadFn = fn(Ustr, PersistedComponentState) -> anyhow::Result<()>;
 type ComponentStateSaveFn = fn(Ustr) -> anyhow::Result<PersistedComponentState>;
+
+struct BacktestResetCallbacks {
+    check: Option<BacktestResetFn>,
+    reset: BacktestResetFn,
+}
 
 #[derive(Clone, Copy)]
 struct ComponentStateCallbacks {
@@ -142,6 +148,7 @@ pub struct Trader {
     /// Component clocks for individual components.
     pub(crate) clocks: IndexMap<ComponentId, Rc<RefCell<dyn Clock>>>,
     clocks_snapshot: OnceCell<ComponentClockSnapshot>,
+    backtest_reset_callbacks: IndexMap<ComponentId, BacktestResetCallbacks>,
     /// Timestamp when the trader was created.
     ts_created: UnixNanos,
     /// Timestamp when the trader was last started.
@@ -189,6 +196,7 @@ impl Trader {
             exec_algorithm_cleanup_fns: AHashMap::new(),
             clocks: IndexMap::new(),
             clocks_snapshot: OnceCell::new(),
+            backtest_reset_callbacks: IndexMap::new(),
             ts_created,
             ts_started: None,
             ts_stopped: None,
@@ -270,6 +278,17 @@ impl Trader {
         self.clocks_snapshot
             .get_or_init(|| self.clocks.values().cloned().collect())
             .clone()
+    }
+
+    /// Returns component IDs and shared clocks in registration order.
+    ///
+    /// Each clock shares its current state with the registered component.
+    pub fn get_component_clocks_with_ids(
+        &self,
+    ) -> impl Iterator<Item = (ComponentId, Rc<RefCell<dyn Clock>>)> + '_ {
+        self.clocks
+            .iter()
+            .map(|(id, clock)| (*id, Rc::clone(clock)))
     }
 
     /// Returns the total number of registered components.
@@ -550,6 +569,14 @@ impl Trader {
         });
         self.strategy_stop_fns.insert(strategy_id, stop_fn);
 
+        self.backtest_reset_callbacks.insert(
+            ComponentId::from(strategy_id),
+            BacktestResetCallbacks {
+                check: Some(Self::check_backtest_strategy_reset::<T>),
+                reset: Self::reset_backtest_strategy::<T>,
+            },
+        );
+
         log::debug!(
             "Added strategy '{strategy_id}' to trader {} with event subscriptions",
             self.trader_id
@@ -781,12 +808,55 @@ impl Trader {
             .insert(exec_algorithm_id, restore_fn);
         self.exec_algorithm_cleanup_fns
             .insert(exec_algorithm_id, cleanup_fn);
+        self.backtest_reset_callbacks.insert(
+            component_id,
+            BacktestResetCallbacks {
+                check: None,
+                reset: Self::reset_backtest_exec_algorithm::<T>,
+            },
+        );
 
         log::info!(
             "Registered execution algorithm {exec_algorithm_id} with trader {}",
             self.trader_id
         );
 
+        Ok(())
+    }
+
+    fn check_backtest_strategy_reset<T>(id: Ustr) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Debug + 'static,
+    {
+        let Some(mut strategy) = try_get_actor_unchecked::<T>(&id) else {
+            anyhow::bail!("Strategy {id} not found while checking backtest reset");
+        };
+
+        drop(strategy.try_clock_mut()?);
+        strategy.strategy_core().check_backtest_reset()
+    }
+
+    fn reset_backtest_strategy<T>(id: Ustr) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Debug + 'static,
+    {
+        let Some(mut strategy) = try_get_actor_unchecked::<T>(&id) else {
+            anyhow::bail!("Strategy {id} not found while resetting backtest state");
+        };
+
+        strategy.strategy_core_mut().reset_backtest_state()
+    }
+
+    fn reset_backtest_exec_algorithm<T>(id: Ustr) -> anyhow::Result<()>
+    where
+        T: ExecutionAlgorithm + ExecutionAlgorithmNative + Debug + 'static,
+    {
+        let Some(mut algorithm) = try_get_actor_unchecked::<T>(&id) else {
+            anyhow::bail!("Execution algorithm {id} not found while resetting backtest state");
+        };
+
+        algorithm.unsubscribe_all_strategy_events();
+        algorithm.exec_algorithm_core_mut().reset();
         Ok(())
     }
 
@@ -882,6 +952,7 @@ impl Trader {
 
         for exec_algorithm_id in exec_algorithm_ids {
             log::debug!("Starting execution algorithm {exec_algorithm_id}");
+
             match self.start_exec_algorithm_if_not_running(exec_algorithm_id) {
                 Ok(true) => restored_exec_algorithm_ids.push(exec_algorithm_id),
                 Ok(false) => {}
@@ -1148,6 +1219,7 @@ impl Trader {
 
         for actor_id in &self.actor_ids {
             log::debug!("Stopping actor {actor_id} after startup failure");
+
             if let Err(e) = Self::stop_component_if_active(actor_id.inner()) {
                 errors.push(format!("actor {actor_id}: {e:#}"));
             }
@@ -1155,6 +1227,7 @@ impl Trader {
 
         for exec_algorithm_id in self.exec_algorithm_ids.clone() {
             log::debug!("Stopping execution algorithm {exec_algorithm_id} after startup failure");
+
             if let Err(e) = Self::stop_component_if_active(exec_algorithm_id.inner()) {
                 errors.push(format!("execution algorithm {exec_algorithm_id}: {e:#}"));
             }
@@ -1168,6 +1241,7 @@ impl Trader {
 
         for strategy_id in &self.strategy_ids {
             log::debug!("Stopping strategy {strategy_id} after startup failure");
+
             if let Err(e) = Self::stop_component_if_active(strategy_id.inner()) {
                 errors.push(format!("strategy {strategy_id}: {e:#}"));
             }
@@ -1192,6 +1266,63 @@ impl Trader {
         }
 
         stop_component(&component_id)
+    }
+
+    /// Checks component clocks and strategy order factories before stopping components.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a clock, strategy, or order factory cannot be accessed.
+    pub fn check_backtest_reset(&self) -> anyhow::Result<()> {
+        for (component_id, clock) in &self.clocks {
+            drop(Self::clock_for_reset(*component_id, clock)?);
+        }
+
+        for (id, callbacks) in &self.backtest_reset_callbacks {
+            Self::check_backtest_component_borrow(id.inner())?;
+            if let Some(check) = callbacks.check {
+                check(id.inner())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Clears framework-owned backtest state before component reset hooks run.
+    ///
+    /// Call after stopping the trader and clearing the order cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a component, clock, or order factory cannot be accessed.
+    pub fn reset_backtest_state(&self) -> anyhow::Result<()> {
+        for (component_id, clock) in &self.clocks {
+            Self::clock_for_reset(*component_id, clock)?.reset();
+        }
+
+        for (id, callbacks) in &self.backtest_reset_callbacks {
+            Self::check_backtest_component_borrow(id.inner())?;
+            (callbacks.reset)(id.inner())?;
+        }
+
+        Ok(())
+    }
+
+    fn check_backtest_component_borrow(id: Ustr) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !with_component_registry(|registry| registry.is_borrowed(&id)),
+            "Component '{id}' is already mutably borrowed"
+        );
+        Ok(())
+    }
+
+    fn clock_for_reset(
+        id: ComponentId,
+        clock: &RefCell<dyn Clock>,
+    ) -> anyhow::Result<RefMut<'_, dyn Clock>> {
+        clock
+            .try_borrow_mut()
+            .map_err(|e| anyhow::anyhow!("Cannot reset clock for {id}: {e}"))
     }
 
     /// Resets all registered components.
@@ -1572,6 +1703,7 @@ impl Trader {
     /// path rejects a component ID this trader already tracks before it mutates anything.
     pub(crate) fn release_component(&mut self, component_id: ComponentId) {
         self.release_component_clock(component_id);
+        self.backtest_reset_callbacks.shift_remove(&component_id);
 
         let id = component_id.inner();
         deregister_component(&id);
@@ -1647,15 +1779,17 @@ impl Trader {
         Ok(())
     }
 
-    /// Saves actor and strategy state in registration order.
+    /// Collects actor and strategy state in registration order and attempts persistence.
     ///
-    /// Empty state is persisted, while a cache without database backing does not invoke
-    /// component callbacks. All callbacks and updates receive an attempt before errors return.
+    /// Empty state is submitted too, while a cache without database backing does not invoke
+    /// component callbacks. All callbacks and updates receive an attempt before collected errors
+    /// return. Persistence write failures are logged by the cache.
     ///
     /// # Errors
     ///
-    /// Returns an error if any component callback or persistence operation fails. The error
-    /// contains every such failure.
+    /// Returns an error if preparing callbacks or collecting component state fails, or the backing
+    /// reports a DeFi currency integrity error. Save-time errors are aggregated across all attempted
+    /// components.
     pub(crate) fn save_state(trader: &Rc<RefCell<Self>>) -> anyhow::Result<()> {
         let (cache, actor_callbacks, strategy_callbacks) = {
             let trader = trader.borrow();
@@ -2223,7 +2357,7 @@ mod tests {
             .as_any_mut()
             .downcast_mut::<VirtualClock>()
             .expect("test default clock must be VirtualClock");
-        test_clock.set_time(1_000_000_000u64.into());
+        test_clock.set_time(1_000_000_000_u64.into());
         drop(clock_ref);
         let msgbus = Rc::new(RefCell::new(MessageBus::new(
             trader_id,
@@ -3934,7 +4068,7 @@ mod tests {
             .as_any_mut()
             .downcast_mut::<VirtualClock>()
             .unwrap()
-            .set_time(3_000_000_000u64.into());
+            .set_time(3_000_000_000_u64.into());
 
         let result = if after_start_failure {
             trader.stop_after_start_failure()
@@ -3952,7 +4086,7 @@ mod tests {
 
         assert_eq!(error.to_string(), format!("{prefix}: {expected_error}"));
         assert_eq!(trader.state(), ComponentState::Stopped);
-        assert_eq!(trader.ts_stopped(), Some(3_000_000_000u64.into()));
+        assert_eq!(trader.ts_stopped(), Some(3_000_000_000_u64.into()));
 
         for (component_id, fail_stop) in components {
             let expected = if fail_stop {
@@ -4419,6 +4553,46 @@ mod tests {
     }
 
     #[rstest]
+    fn test_get_component_clocks_with_ids_tracks_owners_and_membership() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        let empty_count = trader.get_component_clocks_with_ids().count();
+        let ids = [ComponentId::new("STRATEGY-Z"), ComponentId::new("ACTOR-A")];
+        let clocks = ids.map(|id| trader.create_component_clock(id));
+        let original: Vec<_> = trader.get_component_clocks_with_ids().collect();
+
+        let replacement = trader.create_component_clock(ids[0]);
+        let replaced: Vec<_> = trader.get_component_clocks_with_ids().collect();
+
+        trader.release_component_clock(ids[1]);
+        let remaining: Vec<_> = trader.get_component_clocks_with_ids().collect();
+
+        assert_eq!(empty_count, 0);
+        assert_eq!(original.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+
+        for ((_, actual), expected) in original.iter().zip(&clocks) {
+            assert!(Rc::ptr_eq(actual, expected));
+        }
+
+        assert_eq!(replaced.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+        assert!(Rc::ptr_eq(&replaced[0].1, &replacement));
+        assert!(Rc::ptr_eq(&replaced[1].1, &clocks[1]));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, ids[0]);
+        assert!(Rc::ptr_eq(&remaining[0].1, &replacement));
+    }
+
+    #[rstest]
     fn test_component_clock_snapshot_tracks_membership() {
         let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
             create_trader_components();
@@ -4493,7 +4667,7 @@ mod tests {
     fn test_create_component_clock_live_uses_factory_with_distinct_instances() {
         let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, _clock_factory) =
             create_trader_components();
-        let calls = Rc::new(Cell::new(0usize));
+        let calls = Rc::new(Cell::new(0_usize));
         let calls_in_closure = calls.clone();
         let clock_factory = ClockFactory::new(move || {
             calls_in_closure.set(calls_in_closure.get() + 1);
@@ -5176,7 +5350,12 @@ class StateComponent:
         assert!(control_endpoint_registered(retired_id));
         assert!(control_endpoint_registered(retained_id));
 
+        let factory = get_actor_unchecked::<TestStrategy>(&retained_id.inner()).order_factory_rc();
+        factory.borrow_mut().set_client_order_id_count(7);
+
         trader.remove_strategy(&retired_id).unwrap();
+        trader.check_backtest_reset().unwrap();
+        trader.reset_backtest_state().unwrap();
 
         assert!(get_component(&retired_id.inner()).is_none());
         assert!(!actor_exists(&retired_id.inner()));
@@ -5190,6 +5369,7 @@ class StateComponent:
         assert!(get_component(&retained_id.inner()).is_some());
         assert!(actor_exists(&retained_id.inner()));
         assert!(trader.strategy_handler_ids.contains_key(&retained_id));
+        assert_eq!(factory.borrow().client_order_id_count(), 0);
         assert!(
             control_endpoint_registered(retained_id),
             "deregistration must not remove an unrelated strategy's control endpoint",
@@ -5453,6 +5633,7 @@ class StateComponent:
         }
 
         trader.clear_exec_algorithms().unwrap();
+        trader.reset_backtest_state().unwrap();
 
         for exec_algorithm_id in [first_id, second_id] {
             assert!(get_component(&exec_algorithm_id.inner()).is_none());
@@ -6335,7 +6516,7 @@ class ModuleStrategy(Strategy):
     }
 
     /// One trader operation applied by the retirement property test.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum TraderOp {
         AddActor(u8),
         RemoveActor(u8),
@@ -6471,20 +6652,20 @@ class ModuleStrategy(Strategy):
         fn prop_trader_bookkeeping_matches_registries(
             ops in proptest::collection::vec(
                 proptest::prop_oneof![
-                    (0u8..3).prop_map(TraderOp::AddActor),
-                    (0u8..3).prop_map(TraderOp::RemoveActor),
+                    (0_u8..3).prop_map(TraderOp::AddActor),
+                    (0_u8..3).prop_map(TraderOp::RemoveActor),
                     proptest::prelude::Just(TraderOp::ClearActors),
-                    (0u8..3).prop_map(TraderOp::AddStrategy),
-                    (0u8..3).prop_map(TraderOp::RemoveStrategy),
+                    (0_u8..3).prop_map(TraderOp::AddStrategy),
+                    (0_u8..3).prop_map(TraderOp::RemoveStrategy),
                     proptest::prelude::Just(TraderOp::ClearStrategies),
-                    (0u8..3).prop_map(TraderOp::AddExecutionAlgorithm),
+                    (0_u8..3).prop_map(TraderOp::AddExecutionAlgorithm),
                     proptest::prelude::Just(TraderOp::ClearExecutionAlgorithms),
                     proptest::prelude::Just(TraderOp::DisposeComponents),
                 ],
-                1..12usize,
+                1..12_usize,
             ),
         ) {
-            let slots: Vec<u8> = (0u8..3).collect();
+            let slots: Vec<u8> = (0_u8..3).collect();
 
             // Reset up front: a case which fails mid-way never reaches its teardown, and stale
             // registry entries would otherwise corrupt every later shrink iteration

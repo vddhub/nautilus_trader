@@ -35,7 +35,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BookOrder, FundingRateUpdate, TradeTick},
+    data::{Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick},
     enums::{BookType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     fees::MakerTakerFeeRates,
@@ -64,22 +64,24 @@ use super::{
         AxCancelAllOrdersResponse, AxCancelOrderResponse, AxCandle, AxCandleResponse,
         AxCandlesResponse, AxFillsResponse, AxFundingRatesResponse, AxFundingSlotsResponse,
         AxInitialMarginRequirementResponse, AxInstrument, AxInstrumentsResponse,
-        AxOpenOrdersResponse, AxOrderDetail, AxOrderRejectReason, AxOrderStatusQueryResponse,
-        AxOrdersResponse, AxPlaceOrderResponse, AxPositionsResponse,
+        AxOpenOrdersResponse, AxOrderDetail, AxOrderRejectReason, AxOrderStatusDetail,
+        AxOrderStatusQueryResponse, AxOrdersResponse, AxPlaceOrderResponse, AxPositionsResponse,
         AxPreviewAggressiveLimitOrderResponse, AxReplaceOrderResponse, AxRiskSnapshotResponse,
         AxTicker, AxTickerResponse, AxTickersResponse, AxTradesResponse, AxTransactionsResponse,
-        AxWhoAmI, CancelAllOrdersRequest, CancelOrderRequest, PlaceOrderRequest,
-        PreviewAggressiveLimitOrderRequest, ReplaceOrderRequest,
+        AxUnderlyingPricesResponse, AxWhoAmI, CancelAllOrdersRequest, CancelOrderRequest,
+        PlaceOrderRequest, PreviewAggressiveLimitOrderRequest, ReplaceOrderRequest,
     },
     parse::{
-        parse_account_state, parse_bar, parse_fill_report, parse_funding_rate, parse_instrument,
-        parse_order_detail_status_report, parse_order_status, parse_order_status_report,
-        parse_position_status_report, parse_trade_tick, update_order_report_timestamps,
+        parse_account_state, parse_bar, parse_fill_report, parse_funding_rate, parse_index_price,
+        parse_instrument, parse_order_detail_status_report, parse_order_status,
+        parse_order_status_report, parse_position_status_report, parse_trade_tick,
+        update_order_report_timestamps,
     },
     query::{
         GetBookParams, GetCandleParams, GetCandlesParams, GetFillsParams, GetFundingRatesParams,
         GetFundingSlotsParams, GetInstrumentParams, GetOpenOrdersParams, GetOrderStatusParams,
         GetOrdersParams, GetTickerParams, GetTickersParams, GetTradesParams, GetTransactionsParams,
+        GetUnderlyingPricesParams,
     },
 };
 use crate::common::{
@@ -88,7 +90,7 @@ use crate::common::{
         AX_ORDERS_URL,
     },
     credential::Credential,
-    enums::{AxCandleWidth, AxInstrumentState},
+    enums::AxCandleWidth,
     parse::{ax_timestamp_stn_to_unix_nanos, cid_to_client_order_id, client_order_id_to_cid},
 };
 
@@ -852,6 +854,28 @@ impl AxRawHttpClient {
         Ok(response.candle)
     }
 
+    /// Fetches underlying (index) prices for a symbol.
+    ///
+    /// # Endpoint
+    /// `GET /underlying-prices`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response cannot be parsed.
+    pub async fn get_underlying_prices(
+        &self,
+        params: &GetUnderlyingPricesParams,
+    ) -> Result<AxUnderlyingPricesResponse, AxHttpError> {
+        self.send_request::<AxUnderlyingPricesResponse, _>(
+            Method::GET,
+            "/underlying-prices",
+            Some(params),
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Fetches the default page of funding rates for a symbol.
     ///
     /// # Endpoint
@@ -1488,17 +1512,19 @@ impl AxHttpClient {
     ///
     /// Returns an error if the HTTP request fails or instrument parsing fails.
     pub async fn request_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
+        let ts_init = self.generate_ts_init();
         let resp = self
             .inner
             .get_instruments()
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
+        let ts_event = self.generate_ts_init();
 
         let mut instruments: Vec<InstrumentAny> = Vec::new();
+
         for inst in &resp.instruments {
-            if inst.state == AxInstrumentState::Delisted {
+            if inst.delisted_at.is_some() {
                 log::debug!("Skipping delisted instrument: {}", inst.symbol);
                 continue;
             }
@@ -1509,7 +1535,7 @@ impl AxHttpClient {
                 continue;
             }
 
-            match parse_instrument(inst, ts_init, ts_init) {
+            match parse_instrument(inst, ts_event, ts_init) {
                 Ok(instrument) => instruments.push(instrument),
                 Err(e) => {
                     log::warn!("Failed to parse instrument {}: {e}", inst.symbol);
@@ -1526,15 +1552,16 @@ impl AxHttpClient {
     ///
     /// Returns an error if the HTTP request fails or instrument parsing fails.
     pub async fn request_instrument(&self, symbol: Ustr) -> anyhow::Result<InstrumentAny> {
+        let ts_init = self.generate_ts_init();
         let resp = self
             .inner
             .get_instrument(symbol)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
+        let ts_event = self.generate_ts_init();
 
-        parse_instrument(&resp, ts_init, ts_init)
+        parse_instrument(&resp, ts_event, ts_init)
     }
 
     /// Requests an order book snapshot from Ax and builds a Nautilus [`OrderBook`].
@@ -1615,7 +1642,7 @@ impl AxHttpClient {
     /// - The instrument is not found in the cache.
     /// - The HTTP request fails.
     /// - Trade parsing fails.
-    pub async fn request_trade_ticks(
+    pub async fn request_trades(
         &self,
         symbol: Ustr,
         limit: Option<i32>,
@@ -1702,6 +1729,48 @@ impl AxHttpClient {
         }
 
         Ok(bars)
+    }
+
+    /// Requests the latest underlying price for an instrument as a Nautilus [`IndexPriceUpdate`].
+    ///
+    /// AX publishes underlying prices only while the underlying trades, so the latest price can
+    /// be hours old. Returns `None` when AX has no underlying price for the symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is not cached, the HTTP request fails, AX returns a row
+    /// for another symbol, or the price cannot be parsed.
+    pub async fn request_index_price(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<Option<IndexPriceUpdate>> {
+        let symbol = instrument_id.symbol.inner();
+        let mut params = GetUnderlyingPricesParams::new(symbol);
+        params.limit = Some(1);
+        params.sort_ts = Some("desc".to_string());
+
+        let response = self
+            .inner
+            .get_underlying_prices(&params)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let Some(latest) = response.underlying_prices.first() else {
+            return Ok(None);
+        };
+
+        anyhow::ensure!(
+            latest.symbol == symbol,
+            "AX underlying price for {symbol} carried symbol {}",
+            latest.symbol
+        );
+
+        // Resolve after the response so a refresh during the request sets the precision
+        let instrument = self
+            .get_instrument(&symbol)
+            .ok_or_else(|| anyhow::anyhow!("Instrument {symbol} not found in cache"))?;
+        let ts_init = self.generate_ts_init();
+        parse_index_price(latest, &instrument, ts_init).map(Some)
     }
 
     /// Requests funding rates from Ax and parses them to Nautilus types.
@@ -1968,6 +2037,30 @@ impl AxHttpClient {
         order_type: OrderType,
         time_in_force: TimeInForce,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.request_order_status_with_detail(
+            account_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            order_side,
+            order_type,
+            time_in_force,
+        )
+        .await
+        .map(|(report, _)| report)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn request_order_status_with_detail(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: Option<VenueOrderId>,
+        order_side: Option<OrderSide>,
+        order_type: OrderType,
+        time_in_force: TimeInForce,
+    ) -> anyhow::Result<(OrderStatusReport, AxOrderStatusDetail)> {
         let resp = if let Some(ref voi) = venue_order_id {
             self.inner.get_order_status_by_id(voi.as_str()).await
         } else if let Some(ref coid) = client_order_id {
@@ -2047,7 +2140,7 @@ impl AxHttpClient {
             report = report.with_cancel_reason(reason);
         }
 
-        Ok(report)
+        Ok((report, detail))
     }
 
     pub(crate) async fn request_order_report<F>(
@@ -2412,10 +2505,6 @@ impl AxHttpClient {
                         "AX orders returned an empty next_cursor"
                     );
                     anyhow::ensure!(
-                        page_len > 0,
-                        "AX orders returned an empty page with a next_cursor"
-                    );
-                    anyhow::ensure!(
                         seen_cursors.insert(next_cursor.clone()),
                         "AX orders pagination repeated cursor {next_cursor:?}"
                     );
@@ -2620,8 +2709,17 @@ impl AxHttpClient {
         let instrument = self.request_instrument(symbol).await.map_err(|e| {
             anyhow::anyhow!("Failed to resolve AX instrument {symbol} via GET /instrument: {e}")
         })?;
-        self.cache_instrument(instrument.clone());
-        Ok(instrument)
+
+        let mut current = instrument.clone();
+        self.instruments_cache.rcu(|cache| {
+            current = cache
+                .entry(instrument.raw_symbol().inner())
+                .or_insert_with(|| instrument.clone())
+                .clone();
+        });
+
+        self.cache_initialized.store(true, Ordering::Release);
+        Ok(current)
     }
 
     /// Cancels all open orders for an instrument.

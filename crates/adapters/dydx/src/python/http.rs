@@ -111,7 +111,7 @@ impl DydxHttpClient {
     /// This is a convenience method that fetches instruments and populates both
     /// the symbol-based and CLOB pair ID-based caches.
     ///
-    /// On success, existing caches are cleared and repopulated atomically.
+    /// On success, replaces the snapshot while preserving definitions newer than the request.
     /// On failure, existing caches are preserved (no partial updates).
     ///
     /// # Errors
@@ -153,7 +153,7 @@ impl DydxHttpClient {
         })
     }
 
-    /// Gets an instrument from the cache by InstrumentId.
+    /// Gets an instrument from the cache by `InstrumentId`.
     #[pyo3(name = "get_instrument")]
     fn py_get_instrument(&self, py: Python<'_>, symbol: &str) -> PyResult<Option<Py<PyAny>>> {
         use nautilus_model::identifiers::Symbol;

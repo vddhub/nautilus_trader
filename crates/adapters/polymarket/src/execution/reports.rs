@@ -877,11 +877,11 @@ impl PolymarketExecutionClient {
                 }
                 Err(e) => {
                     log::warn!("Failed to fetch confirmed fills for open-order check: {e}");
-                    Default::default()
+                    AHashMap::new()
                 }
             }
         } else {
-            Default::default()
+            AHashMap::new()
         };
 
         Ok(self.report_state().finish_order_status_reports(
@@ -1007,7 +1007,7 @@ impl PolymarketExecutionClient {
         }
     }
 
-    fn resolved_balance_scope(&self) -> ResolvedBalanceScope {
+    pub(super) fn resolved_balance_scope(&self) -> ResolvedBalanceScope {
         ResolvedBalanceScope::from_cache(&self.core.cache(), self.core.venue, self.core.account_id)
     }
 }
@@ -1111,14 +1111,13 @@ impl PolymarketReportClient {
             .authority
             .cached_order
             .as_ref()
-            .map(|order| {
+            .map_or_default(|order| {
                 order
                     .venue_order_ids()
                     .into_iter()
                     .copied()
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
 
         venue_order_ids.push(request.venue_order_id);
         let trade_ids = trades
@@ -1839,24 +1838,8 @@ pub(super) async fn fetch_and_emit_account_state(
     settlement: &SettlementRegistry,
 ) -> anyhow::Result<()> {
     let mut ticket = collateral_locks.lock().begin_refresh(settlement);
-
-    let params = GetBalanceAllowanceParams {
-        asset_type: Some(crate::http::query::AssetType::Collateral),
-        signature_type: Some(signature_type),
-        ..Default::default()
-    };
-
-    if !ticket.confirmed.is_empty() {
-        http_client
-            .update_balance_allowance(params.clone())
-            .await
-            .context("failed to refresh confirmed Polymarket collateral")?;
-    }
-
-    let balance = http_client
-        .get_balance(params)
-        .await
-        .context("failed to fetch balance")?;
+    let balance =
+        fetch_collateral_balance(http_client, signature_type, !ticket.confirmed.is_empty()).await?;
 
     let pusd = get_pusd_currency();
     let account_balance =
@@ -1888,23 +1871,28 @@ pub(super) async fn fetch_and_emit_account_state(
     Ok(())
 }
 
-pub(super) async fn fetch_collateral_balance_pusd(
+pub(super) async fn fetch_collateral_balance(
     http_client: &PolymarketClobHttpClient,
     signature_type: PolymarketSignatureType,
+    refresh_cache: bool,
 ) -> anyhow::Result<Decimal> {
     let params = GetBalanceAllowanceParams {
         asset_type: Some(crate::http::query::AssetType::Collateral),
         signature_type: Some(signature_type),
-        ..Default::default()
+        ..GetBalanceAllowanceParams::default()
     };
 
-    let balance = http_client
+    if refresh_cache {
+        http_client
+            .update_balance_allowance(params.clone())
+            .await
+            .context("failed to refresh confirmed Polymarket collateral")?;
+    }
+
+    http_client
         .get_balance(params)
         .await
-        .context("failed to fetch balance")?;
-
-    let usdc_scale = Decimal::from(1_000_000u32);
-    Ok(balance / usdc_scale)
+        .context("failed to fetch balance")
 }
 
 #[cfg(test)]

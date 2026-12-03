@@ -167,8 +167,12 @@ impl DataSubscriptions {
         self.order_books.remove(&instrument_id);
         self.last_quotes.remove(&instrument_id);
 
+        let mut state = self.instrument_update_state.lock();
+
         if let Some(token_id) = token_id {
-            self.token_meta.remove(&Ustr::from(token_id.as_str()));
+            let token_id = Ustr::from(token_id.as_str());
+            state.disagreements.remove(&token_id);
+            self.token_meta.remove(&token_id);
         } else {
             // Without a cache entry the token id is unresolvable, so match on the routing value
             self.token_meta
@@ -476,7 +480,7 @@ mod tests {
         active_quote_subs.insert(instrument_id);
         active_delta_subs.insert(instrument_id);
         active_trade_subs.insert(instrument_id);
-        book_sync.request_recovery(instrument_id, Instant::now());
+        book_sync.request_recovery_if_subscribed(active_delta_subs, instrument_id, Instant::now());
         pending_auto_loads.lock().insert(instrument_id);
         ws_open_tokens.insert(Ustr::from(instrument.raw_symbol().as_str()));
         order_books.insert(

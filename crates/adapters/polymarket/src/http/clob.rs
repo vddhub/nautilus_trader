@@ -17,7 +17,10 @@
 
 use std::{collections::HashMap, result::Result as StdResult, str::from_utf8, sync::Arc};
 
-use nautilus_core::time::{AtomicTime, get_atomic_clock_realtime};
+use nautilus_core::{
+    UnixNanos,
+    time::{AtomicTime, get_atomic_clock_realtime},
+};
 use nautilus_model::{
     data::BookOrder,
     enums::{BookType, OrderSide},
@@ -41,8 +44,8 @@ use crate::{
     http::{
         error::{Error, Result, decode_response},
         models::{
-            ClobBookResponse, ClobMarketResponse, FeeRateResponse, PolymarketOpenOrder,
-            PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
+            ClobBookResponse, ClobMarketOrderBook, ClobMarketResponse, FeeRateResponse,
+            PolymarketOpenOrder, PolymarketOrder, PolymarketTradeReport, TickSizeResponse,
         },
         pagination::{CollectAll, Completion, CursorProtocol, FetchOutcome, Paginator},
         query::{
@@ -103,6 +106,13 @@ struct BalanceResponse {
     balance: Decimal,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct ClobBookTick {
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    pub(crate) tick_size: Decimal,
+    pub(crate) timestamp: String,
+}
+
 /// Outcome from an authenticated CLOB order-safety heartbeat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeartbeatResponse {
@@ -117,7 +127,7 @@ pub enum HeartbeatResponse {
 /// Handles HTTP transport, L2 HMAC-SHA256 auth signing, pagination, and raw
 /// API calls that closely match Polymarket endpoint specifications.
 /// Credential is always present: the CLOB API requires authentication.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobHttpClient {
     client: HttpClient,
     rate_limiter: Arc<PolymarketRateLimiter>,
@@ -687,6 +697,17 @@ impl PolymarketClobHttpClient {
 
     /// Fetches the order book for a token from the CLOB API (public endpoint).
     pub async fn get_book(&self, token_id: &str) -> Result<ClobBookResponse> {
+        self.fetch_book(token_id).await
+    }
+
+    pub(crate) async fn get_market_order_book(
+        &self,
+        token_id: &str,
+    ) -> Result<ClobMarketOrderBook> {
+        self.fetch_book(token_id).await
+    }
+
+    async fn fetch_book<T: DeserializeOwned>(&self, token_id: &str) -> Result<T> {
         let params = [("token_id", token_id)];
         self.send_get("/book", Some(&params), false).await
     }
@@ -696,7 +717,7 @@ impl PolymarketClobHttpClient {
 ///
 /// Unlike [`PolymarketClobHttpClient`], this client does not require credentials
 /// and is suitable for the data client which only needs public market data.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketClobPublicClient {
     client: HttpClient,
     base_url: String,
@@ -741,6 +762,14 @@ impl PolymarketClobPublicClient {
 
     /// Fetches the order book for a token from the CLOB API.
     pub async fn get_book(&self, token_id: &str) -> Result<ClobBookResponse> {
+        self.fetch_book(token_id).await
+    }
+
+    pub(crate) async fn get_book_tick(&self, token_id: &str) -> Result<ClobBookTick> {
+        self.fetch_book(token_id).await
+    }
+
+    async fn fetch_book<T: DeserializeOwned>(&self, token_id: &str) -> Result<T> {
         let params = [("token_id", token_id)];
         let url = format!("{}/book", self.base_url);
         let response = self
@@ -796,7 +825,7 @@ impl PolymarketClobPublicClient {
             let price = parse_price(&level.price, price_precision)?;
             let size = parse_quantity(&level.size, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, Default::default());
+            book.add(order, 0, i as u64, UnixNanos::default());
         }
 
         let bids_len = resp.bids.len();
@@ -804,7 +833,7 @@ impl PolymarketClobPublicClient {
             let price = parse_price(&level.price, price_precision)?;
             let size = parse_quantity(&level.size, size_precision)?;
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, Default::default());
+            book.add(order, 0, (bids_len + i) as u64, UnixNanos::default());
         }
 
         log::debug!(
@@ -841,6 +870,7 @@ fn canceled_count(response: &BatchCancelResponse) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::UnixNanos;
     use nautilus_model::{
         enums::{BookType, OrderSide},
         identifiers::InstrumentId,
@@ -853,15 +883,15 @@ mod tests {
 
     fn build_book_from_response(resp: &ClobBookResponse) -> OrderBook {
         let instrument_id = InstrumentId::from("TEST.POLYMARKET");
-        let price_precision = 2u8;
-        let size_precision = 2u8;
+        let price_precision = 2_u8;
+        let size_precision = 2_u8;
         let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
 
         for (i, level) in resp.bids.iter().enumerate() {
             let price = parse_price(&level.price, price_precision).unwrap();
             let size = parse_quantity(&level.size, size_precision).unwrap();
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, Default::default());
+            book.add(order, 0, i as u64, UnixNanos::default());
         }
 
         let bids_len = resp.bids.len();
@@ -869,7 +899,7 @@ mod tests {
             let price = parse_price(&level.price, price_precision).unwrap();
             let size = parse_quantity(&level.size, size_precision).unwrap();
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, Default::default());
+            book.add(order, 0, (bids_len + i) as u64, UnixNanos::default());
         }
 
         book

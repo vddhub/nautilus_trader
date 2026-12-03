@@ -21,6 +21,7 @@
 //! data or an [`Error`].
 
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     num::NonZeroU32,
     sync::{Arc, LazyLock},
@@ -33,6 +34,7 @@ use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
     AtomicMap, UUID4, UnixNanos,
     datetime::datetime_to_unix_nanos,
+    serialization::deserialize_decimal_from_str,
     string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -58,6 +60,7 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::Value;
 use ustr::Ustr;
 
@@ -72,14 +75,15 @@ use crate::{
         enums::{
             HyperliquidAccountAbstraction, HyperliquidBarInterval, HyperliquidEnvironment,
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
+            HyperliquidSide,
         },
         parse::{
-            bar_type_to_interval, cache_alias_for_symbol, clamp_price_to_precision,
-            derive_limit_from_trigger, determine_order_list_grouping, extract_inner_error,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
+            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
-            round_to_sig_figs, time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -98,15 +102,17 @@ use crate::{
             HyperliquidExchangeRequest, HyperliquidExchangeResponse,
             HyperliquidExchangeResponseData, HyperliquidExchangeSplitOutcomeParams,
             HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams,
-            HyperliquidExchangeUserOutcomeOp, HyperliquidFills, HyperliquidFundingHistoryEntry,
-            HyperliquidL2Book, HyperliquidMeta, HyperliquidOrderStatus,
-            HyperliquidOrderStatusEntry, HyperliquidRecentTrade, OutcomeMeta, PerpDex, PerpMeta,
-            PerpMetaAndCtxs, RESPONSE_STATUS_OK, SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
+            HyperliquidExchangeUserOutcomeOp, HyperliquidFill, HyperliquidFills,
+            HyperliquidFundingHistoryEntry, HyperliquidL2Book, HyperliquidMeta,
+            HyperliquidOrderStatus, HyperliquidOrderStatusEntry, HyperliquidRecentTrade,
+            OutcomeMeta, PerpDex, PerpMeta, PerpMetaAndCtxs, RESPONSE_STATUS_OK,
+            SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
         },
         parse::{
-            DEFAULT_OUTCOME_QUOTE_CURRENCY, HyperliquidInstrumentDef, create_instrument_from_def,
-            filter_recent_public_trades, get_outcome_currency, instruments_from_defs_owned,
-            parse_fill_report, parse_order_status_report_from_basic, parse_outcome_instruments,
+            DEFAULT_OUTCOME_QUOTE_CURRENCY, FillCommissionError, HyperliquidInstrumentDef,
+            create_instrument_from_def, filter_recent_public_trades, get_outcome_currency,
+            instruments_from_defs_owned, parse_fill_commission, parse_fill_report,
+            parse_order_status_report_from_basic, parse_outcome_instruments,
             parse_perp_instruments_with_collateral, parse_position_status_report,
             parse_recent_public_trade, parse_spot_instruments, parse_spot_position_status_report,
             parse_unlisted_outcome_instrument, resolve_perp_collateral_currency,
@@ -240,7 +246,7 @@ const DEFAULT_FUNDING_RATES_LIMIT: usize = 7 * 24;
 ///
 /// This client handles HTTP infrastructure, request signing, and raw API calls
 /// that closely match Hyperliquid endpoint specifications.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -542,14 +548,28 @@ impl HyperliquidRawHttpClient {
 
     /// Get user fills (trading history).
     pub async fn info_user_fills(&self, user: &str) -> Result<HyperliquidFills> {
-        let request = InfoRequest::user_fills(user);
-        let response = self.send_info_request(&request).await?;
+        let response = self.info_user_fills_response(user).await?;
         serde_json::from_value(response).map_err(Error::Serde)
+    }
+
+    async fn info_user_fills_response(&self, user: &str) -> Result<Value> {
+        let request = InfoRequest::user_fills(user);
+        self.send_info_request(&request).await
     }
 
     /// Get order status for a user.
     pub async fn info_order_status(&self, user: &str, oid: u64) -> Result<HyperliquidOrderStatus> {
         let request = InfoRequest::order_status(user, oid);
+        let response = self.send_info_request(&request).await?;
+        serde_json::from_value(response).map_err(Error::Serde)
+    }
+
+    pub(crate) async fn info_order_status_by_cloid(
+        &self,
+        user: &str,
+        cloid: Cloid,
+    ) -> Result<HyperliquidOrderStatus> {
+        let request = InfoRequest::order_status_by_cloid(user, cloid);
         let response = self.send_info_request(&request).await?;
         serde_json::from_value(response).map_err(Error::Serde)
     }
@@ -658,7 +678,7 @@ impl HyperliquidRawHttpClient {
 
     async fn send_info_request(&self, request: &InfoRequest) -> Result<Value> {
         let base_w = info_base_weight(request);
-        let mut attempt = 0u32;
+        let mut attempt = 0_u32;
 
         loop {
             self.info_limiter.acquire(base_w).await;
@@ -828,7 +848,7 @@ impl HyperliquidRawHttpClient {
         }
     }
 
-    /// Build a signed exchange request using the typed HyperliquidExchangeAction enum.
+    /// Build a signed exchange request using the typed `HyperliquidExchangeAction` enum.
     ///
     /// # Errors
     ///
@@ -887,7 +907,7 @@ impl HyperliquidRawHttpClient {
         Ok(request)
     }
 
-    /// Send a signed action to the exchange using the typed HyperliquidExchangeAction enum.
+    /// Send a signed action to the exchange using the typed `HyperliquidExchangeAction` enum.
     ///
     /// This is the preferred method for placing orders as it uses properly typed
     /// structures that match Hyperliquid's API expectations exactly.
@@ -975,7 +995,7 @@ impl HyperliquidRawHttpClient {
 /// This domain client wraps [`HyperliquidRawHttpClient`] and provides methods that work
 /// with Nautilus domain types. It maintains an instrument cache and handles conversions
 /// between Hyperliquid API responses and Nautilus domain models.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.hyperliquid", from_py_object)
@@ -1002,6 +1022,7 @@ pub struct HyperliquidHttpClient {
     normalize_prices: bool,
     market_order_slippage_bps: u32,
     include_builder_attribution: bool,
+    product_type_mask: u8,
 }
 
 impl Default for HyperliquidHttpClient {
@@ -1012,6 +1033,10 @@ impl Default for HyperliquidHttpClient {
 }
 
 impl HyperliquidHttpClient {
+    const ALL_PRODUCT_TYPES: u8 = Self::product_type_flag(HyperliquidProductType::Perp)
+        | Self::product_type_flag(HyperliquidProductType::Spot)
+        | Self::product_type_flag(HyperliquidProductType::Outcome);
+
     /// Creates a new [`HyperliquidHttpClient`] for public endpoints only.
     ///
     /// # Errors
@@ -1055,6 +1080,7 @@ impl HyperliquidHttpClient {
             normalize_prices: true,
             market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
             include_builder_attribution: true,
+            product_type_mask: Self::ALL_PRODUCT_TYPES,
         }
     }
 
@@ -1160,6 +1186,7 @@ impl HyperliquidHttpClient {
             normalize_prices: true,
             market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
             include_builder_attribution: true,
+            product_type_mask: Self::ALL_PRODUCT_TYPES,
         })
     }
 
@@ -1238,6 +1265,7 @@ impl HyperliquidHttpClient {
                     normalize_prices: true,
                     market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
                     include_builder_attribution: true,
+                    product_type_mask: Self::ALL_PRODUCT_TYPES,
                 })
             }
             None => {
@@ -1282,6 +1310,7 @@ impl HyperliquidHttpClient {
             normalize_prices: true,
             market_order_slippage_bps: crate::common::parse::DEFAULT_MARKET_SLIPPAGE_BPS,
             include_builder_attribution: true,
+            product_type_mask: Self::ALL_PRODUCT_TYPES,
         })
     }
 
@@ -1297,7 +1326,7 @@ impl HyperliquidHttpClient {
         self.normalize_prices
     }
 
-    /// Sets whether to normalize order prices to 5 significant figures.
+    /// Sets whether to normalize order prices to the venue price grid.
     pub fn set_normalize_prices(&mut self, value: bool) {
         self.normalize_prices = value;
     }
@@ -1355,12 +1384,12 @@ impl HyperliquidHttpClient {
         }
     }
 
-    /// Gets the account address for queries: account_address if configured
+    /// Gets the account address for queries: `account_address` if configured
     /// (agent wallet), then vault address, otherwise the user (EOA) address.
     ///
     /// # Errors
     ///
-    /// Returns an error if the client has no signer configured and no account_address override is
+    /// Returns an error if the client has no signer configured and no `account_address` override is
     /// set.
     pub fn get_account_address(&self) -> Result<String> {
         if let Some(addr) = &self.account_address {
@@ -1510,7 +1539,8 @@ impl HyperliquidHttpClient {
         }
 
         // Spot fills use @{pair_index} format, translate to full symbol and look up
-        if coin.starts_with('@')
+        if product_type.is_none_or(|product| product == HyperliquidProductType::Spot)
+            && coin.starts_with('@')
             && let Some(symbol) = self.spot_fill_coins.load().get(coin)
         {
             // Look up by full symbol in instruments map (not instruments_by_coin
@@ -1522,7 +1552,8 @@ impl HyperliquidHttpClient {
 
         // Settled HIP-4 outcomes drop out of `outcomeMeta`, so uncached
         // instruments default to USDC because the encoding lacks a quote token.
-        if let Ok(asset_id) = parse_outcome_symbol(coin)
+        if product_type.is_none_or(|product| product == HyperliquidProductType::Outcome)
+            && let Ok(asset_id) = parse_outcome_symbol(coin)
             && let Ok(def) = parse_unlisted_outcome_instrument(asset_id)
             && let Some(instrument) = create_instrument_from_def(&def, self.clock.get_time_ns())
         {
@@ -1532,7 +1563,9 @@ impl HyperliquidHttpClient {
         }
 
         // Vault tokens aren't in standard API, create synthetic instruments
-        if coin.starts_with(VAULT_TOKEN_PREFIX) {
+        if product_type.is_none_or(|product| product == HyperliquidProductType::Spot)
+            && coin.starts_with(VAULT_TOKEN_PREFIX)
+        {
             log::debug!("Creating synthetic instrument for vault token: {coin}");
 
             let ts_event = self.clock.get_time_ns();
@@ -1589,6 +1622,38 @@ impl HyperliquidHttpClient {
         }
     }
 
+    pub(crate) fn set_product_types(
+        &mut self,
+        product_types: Vec<HyperliquidProductType>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !product_types.is_empty(),
+            "Execution product_types must not be empty"
+        );
+        self.product_type_mask = product_types
+            .into_iter()
+            .fold(0, |mask, product| mask | Self::product_type_flag(product));
+        Ok(())
+    }
+
+    fn allows_product(&self, product: HyperliquidProductType) -> bool {
+        self.product_type_mask & Self::product_type_flag(product) != 0
+    }
+
+    pub(crate) fn allows_instrument(&self, instrument_id: InstrumentId) -> bool {
+        instrument_id.venue == *HYPERLIQUID_VENUE
+            && HyperliquidProductType::from_symbol(instrument_id.symbol.as_str())
+                .is_ok_and(|product| self.allows_product(product))
+    }
+
+    const fn product_type_flag(product: HyperliquidProductType) -> u8 {
+        match product {
+            HyperliquidProductType::Perp => 1,
+            HyperliquidProductType::Spot => 2,
+            HyperliquidProductType::Outcome => 4,
+        }
+    }
+
     /// Set the account ID for this client.
     ///
     /// This is required for generating reports with the correct account ID.
@@ -1598,7 +1663,9 @@ impl HyperliquidHttpClient {
 
     /// Fetch and parse all instrument definitions, populating the asset indices cache.
     pub async fn request_instrument_defs(&self) -> Result<Vec<HyperliquidInstrumentDef>> {
-        Ok(self.load_instrument_defs().await?.0)
+        let (defs, _) = self.load_instrument_defs().await?;
+        self.cache_asset_indices_from_defs(&defs);
+        Ok(defs)
     }
 
     /// Loads all instrument definitions, together with the product types whose
@@ -1738,11 +1805,13 @@ impl HyperliquidHttpClient {
                 );
             }
         }
-        let defs = deduped;
 
-        // Populate asset indices for all instruments (including filtered HIP-3)
+        Ok((deduped, loaded))
+    }
+
+    fn cache_asset_indices_from_defs(&self, defs: &[HyperliquidInstrumentDef]) {
         self.asset_indices.rcu(|m| {
-            for def in &defs {
+            for def in defs {
                 m.insert(def.symbol, def.asset_index);
             }
         });
@@ -1750,8 +1819,6 @@ impl HyperliquidHttpClient {
             "Populated asset indices map (count={})",
             self.asset_indices.len()
         );
-
-        Ok((defs, loaded))
     }
 
     /// Converts instrument definitions into Nautilus instruments.
@@ -1766,9 +1833,16 @@ impl HyperliquidHttpClient {
         Ok(self.convert_defs(defs))
     }
 
+    pub(crate) async fn fetch_instruments(&self) -> Result<Vec<InstrumentAny>> {
+        let (defs, _) = self.load_instrument_defs().await?;
+        Ok(self.convert_defs(defs))
+    }
+
     /// Fetch all available instruments together with the market status of each.
     pub(crate) async fn request_instruments_with_statuses(&self) -> Result<InstrumentSnapshot> {
         let (defs, loaded) = self.load_instrument_defs().await?;
+        self.cache_asset_indices_from_defs(&defs);
+
         let def_statuses: AHashMap<Ustr, MarketStatusAction> = defs
             .iter()
             .map(|def| {
@@ -1781,6 +1855,11 @@ impl HyperliquidHttpClient {
             })
             .collect();
         let instruments = self.convert_defs(defs);
+
+        // The standard perp fallback can supply instruments without full product coverage
+        if instruments.is_empty() && loaded.is_empty() {
+            return Err(Error::exchange("no usable metadata"));
+        }
 
         // Defs that fail conversion yield no instrument, so they get no status
         let statuses = instruments
@@ -1860,8 +1939,8 @@ impl HyperliquidHttpClient {
     /// Get asset index for a symbol from the cached map.
     ///
     /// For perps: index in meta.universe (0, 1, 2, ...).
-    /// For spot: 10_000 + index in spotMeta.universe.
-    /// For HIP-3: 100_000 + dex_index * 10_000 + index in dex meta.universe.
+    /// For spot: `10_000` + index in spotMeta.universe.
+    /// For HIP-3: `100_000` + `dex_index` * `10_000` + index in dex meta.universe.
     ///
     /// Returns `None` if the symbol is not found in the map.
     pub fn get_asset_index(&self, symbol: &str) -> Option<u32> {
@@ -1974,6 +2053,52 @@ impl HyperliquidHttpClient {
     /// Get user fills (trading history).
     pub async fn info_user_fills(&self, user: &str) -> Result<HyperliquidFills> {
         self.inner.info_user_fills(user).await
+    }
+
+    pub(crate) async fn info_query_order_fills(
+        &self,
+        user: &str,
+        oid: u64,
+        report: &OrderStatusReport,
+        cloid: Cloid,
+    ) -> anyhow::Result<HyperliquidFills> {
+        let response = self.inner.info_user_fills_response(user).await?;
+
+        // Identify an owned fee before fields needed only for a fill report can reject the row
+        for row in response.as_array().into_iter().flatten() {
+            if row["oid"].as_u64() != Some(oid) {
+                continue;
+            }
+
+            let Ok(fill) = QueryOrderFillFee::deserialize(row) else {
+                continue;
+            };
+
+            if Some(fill.side.into()) != report.order_side
+                || fill
+                    .cloid
+                    .is_some_and(|value| Cloid::from_hex(value).ok() != Some(cloid))
+            {
+                continue;
+            }
+
+            let product_type = self.product_type_for_venue_coin(&fill.coin);
+            if !self.allows_product(product_type) {
+                continue;
+            }
+
+            if let Some(instrument) = self.get_or_create_instrument(&fill.coin, Some(product_type))
+                && instrument.id() == report.instrument_id
+                && let Err(e) =
+                    parse_fill_commission(fill.fee, fill.fee_token.as_str(), &instrument)
+                && e.is::<FillCommissionError>()
+            {
+                return Err(e.context(format!("venue order {oid}")));
+            }
+        }
+
+        let fills = serde_json::from_value(response).map_err(Error::Serde)?;
+        Ok(fills)
     }
 
     /// Get order status for a user.
@@ -2200,10 +2325,16 @@ impl HyperliquidHttpClient {
 
         // Submit cancellation
         let response = self.inner.post_action_exec(&action).await?;
-
-        // Check response - only check for error status
         match response {
-            ref r @ HyperliquidExchangeResponse::Status { .. } if r.is_ok() => Ok(()),
+            ref r @ HyperliquidExchangeResponse::Status { .. } if r.is_ok() => {
+                if let Some(reason) = extract_inner_error(r) {
+                    Err(Error::bad_request(format!(
+                        "Cancel order rejected: {reason}"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
             HyperliquidExchangeResponse::Status {
                 status,
                 response: error_data,
@@ -2512,7 +2643,7 @@ impl HyperliquidHttpClient {
     /// Request order status reports for a user.
     ///
     /// Fetches frontend open orders from the default and all cached builder dexes when unfiltered,
-    /// or from the dex selected by an instrument filter, then parses them into OrderStatusReports.
+    /// or from the dex selected by an instrument filter, then parses them into `OrderStatusReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -2548,6 +2679,12 @@ impl HyperliquidHttpClient {
         instrument_id: Option<InstrumentId>,
         dexes: &[Option<Ustr>],
     ) -> Result<ReportSweep<OrderStatusReport>> {
+        if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
+            return Err(Error::bad_request(
+                "Instrument outside execution product scope",
+            ));
+        }
+
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -2572,14 +2709,20 @@ impl HyperliquidHttpClient {
                     }
                 };
 
-                let instrument = match self.get_or_create_instrument(&order.coin, None) {
-                    Some(instrument) => instrument,
-                    // get_or_create_instrument warns with the coin
-                    None => {
-                        complete = false;
-                        continue;
-                    }
-                };
+                let product_type = self.product_type_for_venue_coin(&order.coin);
+                if !self.allows_product(product_type) {
+                    continue;
+                }
+
+                let instrument =
+                    match self.get_or_create_instrument(&order.coin, Some(product_type)) {
+                        Some(instrument) => instrument,
+                        // get_or_create_instrument warns with the coin
+                        None => {
+                            complete = false;
+                            continue;
+                        }
+                    };
 
                 if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                     continue;
@@ -2637,6 +2780,12 @@ impl HyperliquidHttpClient {
         entries: Vec<HyperliquidOrderStatusEntry>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<OrderStatusReport>> {
+        if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
+            return Err(Error::bad_request(
+                "Instrument outside execution product scope",
+            ));
+        }
+
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -2645,14 +2794,20 @@ impl HyperliquidHttpClient {
         let ts_init = self.clock.get_time_ns();
 
         for entry in entries {
-            let instrument = match self.get_or_create_instrument(&entry.order.coin, None) {
-                // get_or_create_instrument warns with the coin
-                Some(instrument) => instrument,
-                None => {
-                    complete = false;
-                    continue;
-                }
-            };
+            let product_type = self.product_type_for_venue_coin(&entry.order.coin);
+            if !self.allows_product(product_type) {
+                continue;
+            }
+
+            let instrument =
+                match self.get_or_create_instrument(&entry.order.coin, Some(product_type)) {
+                    // get_or_create_instrument warns with the coin
+                    Some(instrument) => instrument,
+                    None => {
+                        complete = false;
+                        continue;
+                    }
+                };
 
             if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                 continue;
@@ -2716,7 +2871,7 @@ impl HyperliquidHttpClient {
     /// Request a single order status report by venue order ID.
     ///
     /// Queries `info_frontend_open_orders` and filters for the given oid so the
-    /// result includes trigger metadata (trigger_px, tpsl, trailing_stop, etc.).
+    /// result includes trigger metadata (`trigger_px`, tpsl, `trailing_stop`, etc.).
     /// Falls back to `info_order_status` when the order is no longer open.
     ///
     /// # Errors
@@ -2756,7 +2911,12 @@ impl HyperliquidHttpClient {
         };
 
         if let Some(order) = orders.into_iter().find(|o| o.oid == oid) {
-            let instrument = match self.get_or_create_instrument(&order.coin, None) {
+            let product_type = self.product_type_for_venue_coin(&order.coin);
+            if !self.allows_product(product_type) {
+                return Err(Error::bad_request("Order outside execution product scope"));
+            }
+
+            let instrument = match self.get_or_create_instrument(&order.coin, Some(product_type)) {
                 Some(inst) => inst,
                 None => {
                     return Err(Error::bad_request(format!(
@@ -2794,7 +2954,51 @@ impl HyperliquidHttpClient {
             None => return Ok(None),
         };
 
-        let instrument = match self.get_or_create_instrument(&entry.order.coin, None) {
+        self.order_status_report_from_entry(entry, account_id, ts_init)
+            .map(Some)
+    }
+
+    // Queries `orderStatus`, which also returns closed orders, unlike the open-order search
+    pub(crate) async fn request_order_status_report_by_cloid(
+        &self,
+        user: &str,
+        client_order_id: &ClientOrderId,
+    ) -> Result<Option<OrderStatusReport>> {
+        let account_id = self
+            .account_id
+            .ok_or_else(|| Error::bad_request("Account ID not set"))?;
+
+        let ts_init = self.clock.get_time_ns();
+
+        let cloid = self
+            .cached_client_order_id_cloid(client_order_id)
+            .unwrap_or_else(|| Cloid::from_client_order_id(*client_order_id));
+
+        let response = self.inner.info_order_status_by_cloid(user, cloid).await?;
+        let entry = match response.into_order() {
+            Some(e) => e,
+            None => return Ok(None),
+        };
+
+        let mut report = self.order_status_report_from_entry(entry, account_id, ts_init)?;
+        report.client_order_id = Some(*client_order_id);
+        Ok(Some(report))
+    }
+
+    fn order_status_report_from_entry(
+        &self,
+        entry: HyperliquidOrderStatusEntry,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+    ) -> Result<OrderStatusReport> {
+        let oid = entry.order.oid;
+        let product_type = self.product_type_for_venue_coin(&entry.order.coin);
+        if !self.allows_product(product_type) {
+            return Err(Error::bad_request("Order outside execution product scope"));
+        }
+
+        let instrument = match self.get_or_create_instrument(&entry.order.coin, Some(product_type))
+        {
             Some(inst) => inst,
             None => {
                 return Err(Error::bad_request(format!(
@@ -2848,7 +3052,7 @@ impl HyperliquidHttpClient {
             report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
         }
 
-        Ok(Some(report))
+        Ok(report)
     }
 
     /// Request a single order status report by client order ID.
@@ -2893,7 +3097,12 @@ impl HyperliquidHttpClient {
             None => return Ok(None),
         };
 
-        let instrument = match self.get_or_create_instrument(&order.coin, None) {
+        let product_type = self.product_type_for_venue_coin(&order.coin);
+        if !self.allows_product(product_type) {
+            return Err(Error::bad_request("Order outside execution product scope"));
+        }
+
+        let instrument = match self.get_or_create_instrument(&order.coin, Some(product_type)) {
             Some(inst) => inst,
             None => {
                 return Err(Error::bad_request(format!(
@@ -2923,7 +3132,7 @@ impl HyperliquidHttpClient {
 
     /// Request fill reports for a user.
     ///
-    /// Fetches user fills via `info_user_fills` and parses them into FillReports.
+    /// Fetches user fills via `info_user_fills` and parses them into `FillReports`.
     /// This method requires instruments to be added to the client cache via `cache_instrument()`.
     ///
     /// For vault tokens (starting with "vntls:") that are not in the cache, synthetic instruments
@@ -2955,9 +3164,15 @@ impl HyperliquidHttpClient {
 
     pub(crate) fn fill_reports_from_response(
         &self,
-        fills_response: HyperliquidFills,
+        fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<FillReport>> {
+        if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
+            return Err(Error::bad_request(
+                "Instrument outside execution product scope",
+            ));
+        }
+
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -2966,9 +3181,15 @@ impl HyperliquidHttpClient {
         let mut complete = true;
         let ts_init = self.clock.get_time_ns();
 
-        for fill in fills_response {
+        for fill in fills {
+            let fill = fill.borrow();
+            let product_type = self.product_type_for_venue_coin(&fill.coin);
+            if !self.allows_product(product_type) {
+                continue;
+            }
+
             // Get instrument from cache or create synthetic for vault tokens
-            let instrument = match self.get_or_create_instrument(&fill.coin, None) {
+            let instrument = match self.get_or_create_instrument(&fill.coin, Some(product_type)) {
                 Some(inst) => inst,
                 // get_or_create_instrument warns with the coin
                 None => {
@@ -2985,7 +3206,7 @@ impl HyperliquidHttpClient {
             }
 
             // Parse to FillReport
-            match parse_fill_report(&fill, &instrument, account_id, ts_init) {
+            match parse_fill_report(fill, &instrument, account_id, ts_init) {
                 Ok(report) => reports.push(report),
                 Err(e) => {
                     log::error!("Failed to parse fill report: {e}");
@@ -3052,11 +3273,20 @@ impl HyperliquidHttpClient {
         let filter_product = instrument_id
             .and_then(|id| HyperliquidProductType::from_symbol(id.symbol.as_str()).ok());
 
-        let fetch_perp = !matches!(
-            filter_product,
-            Some(HyperliquidProductType::Spot | HyperliquidProductType::Outcome)
-        );
-        let fetch_spot = filter_product != Some(HyperliquidProductType::Perp);
+        if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
+            return Err(Error::bad_request(
+                "Instrument outside execution product scope",
+            ));
+        }
+
+        let fetch_perp = self.allows_product(HyperliquidProductType::Perp)
+            && !matches!(
+                filter_product,
+                Some(HyperliquidProductType::Spot | HyperliquidProductType::Outcome)
+            );
+        let fetch_spot = filter_product != Some(HyperliquidProductType::Perp)
+            && (self.allows_product(HyperliquidProductType::Spot)
+                || self.allows_product(HyperliquidProductType::Outcome));
 
         let mut reports = Vec::new();
         let mut complete = true;
@@ -3087,7 +3317,9 @@ impl HyperliquidHttpClient {
                     .and_then(|coin| coin.as_str())
                     .ok_or_else(|| Error::bad_request("coin not found in position"))?;
 
-                let instrument = match self.get_or_create_instrument(&Ustr::from(coin), None) {
+                let instrument = match self
+                    .get_or_create_instrument(&Ustr::from(coin), Some(HyperliquidProductType::Perp))
+                {
                     Some(instrument) => instrument,
                     // get_or_create_instrument warns with the coin
                     None => {
@@ -3255,6 +3487,12 @@ impl HyperliquidHttpClient {
         user: &str,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<PositionStatusReport>> {
+        if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
+            return Err(Error::bad_request(
+                "Instrument outside execution product scope",
+            ));
+        }
+
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -3286,6 +3524,10 @@ impl HyperliquidHttpClient {
                 Ok(HyperliquidProductType::Outcome) => HyperliquidProductType::Outcome,
                 _ => HyperliquidProductType::Spot,
             };
+
+            if !self.allows_product(product_type) {
+                continue;
+            }
 
             let instrument = match self.get_or_create_instrument(&balance.coin, Some(product_type))
             {
@@ -3321,7 +3563,7 @@ impl HyperliquidHttpClient {
     /// Request historical bars for an instrument.
     ///
     /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where end_timestamp >= current time) are filtered out.
+    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
     ///
     /// # Errors
     ///
@@ -3646,16 +3888,12 @@ impl HyperliquidHttpClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => {
-                        let derived = derive_limit_from_trigger(
-                            tp.as_decimal().normalize(),
-                            is_buy,
-                            self.market_order_slippage_bps,
-                        );
-                        let sig_rounded = round_to_sig_figs(derived, 5);
-                        clamp_price_to_precision(sig_rounded, price_precision.unwrap_or(2), is_buy)
-                            .normalize()
-                    }
+                    Some(tp) => derive_trigger_limit_price(
+                        tp.as_decimal(),
+                        is_buy,
+                        price_precision.unwrap_or(2),
+                        self.market_order_slippage_bps,
+                    ),
                     None => Decimal::ZERO,
                 }
             }
@@ -3780,9 +4018,9 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Submit an order using an OrderAny object.
+    /// Submit an order using an `OrderAny` object.
     ///
-    /// This is a convenience method that wraps submit_order.
+    /// This is a convenience method that wraps `submit_order`.
     ///
     /// # Errors
     ///
@@ -4138,7 +4376,44 @@ impl HyperliquidHttpClient {
         Ok(Some(report))
     }
 
+    pub(crate) fn allows_venue_coin(&self, coin: &Ustr) -> bool {
+        self.allows_product(self.product_type_for_venue_coin(coin))
+    }
+
+    fn product_type_for_venue_coin(&self, coin: &Ustr) -> HyperliquidProductType {
+        // A cached base alias such as BTC for BTC/USDC does not identify a Spot wire coin.
+        // Venue coin names can themselves end in -SPOT or -OUTCOME.
+        let cached = self.instruments_by_coin.load();
+        for product in [
+            HyperliquidProductType::Outcome,
+            HyperliquidProductType::Perp,
+            HyperliquidProductType::Spot,
+        ] {
+            if cached
+                .get(&(*coin, product))
+                .is_some_and(|instrument| instrument.raw_symbol().as_str() == coin.as_str())
+            {
+                return product;
+            }
+        }
+
+        if coin.starts_with('#') || coin.starts_with('+') {
+            HyperliquidProductType::Outcome
+        } else if coin.starts_with('@')
+            || coin.contains('/')
+            || coin.starts_with(VAULT_TOKEN_PREFIX)
+        {
+            HyperliquidProductType::Spot
+        } else {
+            HyperliquidProductType::Perp
+        }
+    }
+
     fn reconciliation_dexes(&self, instrument_id: Option<InstrumentId>) -> Vec<Option<Ustr>> {
+        if !self.allows_product(HyperliquidProductType::Perp) {
+            return vec![None];
+        }
+
         if let Some(instrument_id) = instrument_id {
             return vec![perp_dex_from_symbol(instrument_id.symbol.as_str())];
         }
@@ -4156,6 +4431,10 @@ impl HyperliquidHttpClient {
         historical_orders: &[HyperliquidOrderStatusEntry],
         fills: &HyperliquidFills,
     ) -> Result<Vec<Option<Ustr>>> {
+        if !self.allows_product(HyperliquidProductType::Perp) {
+            return Ok(vec![None]);
+        }
+
         if historical_orders.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT
             || fills.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT
         {
@@ -4178,6 +4457,17 @@ impl HyperliquidHttpClient {
 
         Ok(reconciliation_dexes_from_builders(builder_dexes))
     }
+}
+
+#[derive(Deserialize)]
+struct QueryOrderFillFee {
+    coin: Ustr,
+    side: HyperliquidSide,
+    cloid: Option<String>,
+    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    fee: Decimal,
+    #[serde(rename = "feeToken")]
+    fee_token: Ustr,
 }
 
 // A reconciliation snapshot with its completeness flag: `complete` is false when
@@ -4285,7 +4575,7 @@ fn resolve_perp_dex_name(
 /// Returns the asset index base for a perp dex.
 ///
 /// Standard perps (dex 0) start at 0. HIP-3 dexes start at
-/// 100_000 + dex_index * 10_000.
+/// `100_000` + `dex_index` * `10_000`.
 fn perp_dex_asset_index_base(dex_index: usize) -> u32 {
     if dex_index == 0 {
         0
@@ -4411,6 +4701,177 @@ mod tests {
 
     const TEST_PRIVATE_KEY: &str =
         "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    #[rstest]
+    #[case::perp(vec![HyperliquidProductType::Perp])]
+    #[case::spot(vec![HyperliquidProductType::Spot])]
+    #[case::outcome(vec![HyperliquidProductType::Outcome])]
+    #[case::perp_spot(vec![HyperliquidProductType::Perp, HyperliquidProductType::Spot])]
+    #[case::perp_outcome(vec![HyperliquidProductType::Perp, HyperliquidProductType::Outcome])]
+    #[case::spot_outcome(vec![HyperliquidProductType::Spot, HyperliquidProductType::Outcome])]
+    #[case::all(vec![HyperliquidProductType::Perp, HyperliquidProductType::Spot, HyperliquidProductType::Outcome])]
+    #[case::duplicates(vec![HyperliquidProductType::Perp, HyperliquidProductType::Perp])]
+    fn test_execution_product_scope_compiles_configuration_and_preserves_clones(
+        #[case] products: Vec<HyperliquidProductType>,
+    ) {
+        let mut client = HyperliquidHttpClient::default();
+        client.set_product_types(products.clone()).unwrap();
+        let cloned = client.clone();
+        assert!(client.set_product_types(vec![]).is_err());
+        let instruments = [
+            (
+                HyperliquidProductType::Perp,
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            ),
+            (
+                HyperliquidProductType::Spot,
+                InstrumentId::from("BTC-USDC-SPOT.HYPERLIQUID"),
+            ),
+            (
+                HyperliquidProductType::Outcome,
+                InstrumentId::from("1-YES-OUTCOME.HYPERLIQUID"),
+            ),
+        ];
+
+        for (product, instrument_id) in instruments {
+            assert_eq!(
+                client.allows_instrument(instrument_id),
+                products.contains(&product)
+            );
+            assert_eq!(
+                cloned.allows_instrument(instrument_id),
+                products.contains(&product)
+            );
+        }
+
+        client
+            .set_product_types(vec![HyperliquidProductType::Spot])
+            .unwrap();
+
+        for (product, instrument_id) in instruments {
+            assert_eq!(
+                client.allows_instrument(instrument_id),
+                product == HyperliquidProductType::Spot
+            );
+            assert_eq!(
+                cloned.allows_instrument(instrument_id),
+                products.contains(&product)
+            );
+        }
+        assert!(!cloned.allows_instrument(InstrumentId::from("BTC-USD-PERP.BINANCE")));
+    }
+
+    #[rstest]
+    #[case("#200", HyperliquidProductType::Perp, HyperliquidProductType::Outcome)]
+    #[case(
+        "vntls:SCOPE",
+        HyperliquidProductType::Outcome,
+        HyperliquidProductType::Spot
+    )]
+    fn test_execution_product_scope_respects_explicit_product_resolution(
+        #[case] coin: &str,
+        #[case] wrong: HyperliquidProductType,
+        #[case] correct: HyperliquidProductType,
+    ) {
+        let client = HyperliquidHttpClient::default();
+        let coin = Ustr::from(coin);
+
+        assert!(
+            client
+                .get_or_create_instrument(&coin, Some(wrong))
+                .is_none()
+        );
+        assert!(client.instruments_by_coin.load().is_empty());
+        assert!(
+            client
+                .get_or_create_instrument(&coin, Some(correct))
+                .is_some()
+        );
+    }
+
+    #[rstest]
+    #[case("xyz:ASSET-SPOT")]
+    #[case("xyz:ASSET-OUTCOME")]
+    fn test_execution_product_scope_uses_venue_coin_identity(#[case] coin: &str) {
+        let mut client = HyperliquidHttpClient::default();
+        let meta = perp_meta_with_assets(&[coin]);
+        let defs = crate::http::parse::parse_perp_instruments(&meta, 0).unwrap();
+        let instrument =
+            crate::http::parse::create_instrument_from_def(&defs[0], UnixNanos::default()).unwrap();
+        client.cache_instrument(&instrument);
+        client
+            .set_product_types(vec![HyperliquidProductType::Perp])
+            .unwrap();
+
+        assert!(client.allows_instrument(instrument.id()));
+        assert!(client.allows_venue_coin(&Ustr::from(coin)));
+
+        client
+            .set_product_types(vec![
+                HyperliquidProductType::Spot,
+                HyperliquidProductType::Outcome,
+            ])
+            .unwrap();
+        assert!(!client.allows_venue_coin(&Ustr::from(coin)));
+    }
+
+    #[rstest]
+    #[case::spot(HyperliquidProductType::Spot, true)]
+    #[case::perp(HyperliquidProductType::Perp, false)]
+    #[tokio::test]
+    async fn test_execution_product_scope_cached_cloid_query(
+        #[case] product: HyperliquidProductType,
+        #[case] allowed: bool,
+    ) {
+        let coid = ClientOrderId::from("O-CACHED-CLOID-SCOPE");
+        let cloid = Cloid::from_hex("0x000000000000000000000000000000ab").unwrap();
+        assert_ne!(cloid, Cloid::from_client_order_id(coid));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/info",
+            post(move |Json(request): Json<Value>| async move {
+                assert_eq!(request["type"], "frontendOpenOrders");
+                Json(json!([{
+                    "coin": "vntls:SCOPE", "side": "B", "limitPx": "1", "sz": "2",
+                    "oid": 101, "timestamp": 1_700_000_000_000_u64, "origSz": "2",
+                    "cloid": cloid.to_hex(),
+                }]))
+            }),
+        );
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let mut client = HyperliquidHttpClient::default();
+        client.set_base_info_url(format!("http://{addr}/info"));
+        client.set_account_id(AccountId::from("HYPERLIQUID-001"));
+        client.set_product_types(vec![product]).unwrap();
+        client.cache_client_order_id_cloid(coid, cloid);
+        let cloned = client.clone();
+        let result = cloned
+            .request_order_status_report_by_client_order_id(
+                "0x0000000000000000000000000000000000000001",
+                &coid,
+            )
+            .await;
+
+        if allowed {
+            let report = result.unwrap().unwrap();
+            assert_eq!(report.client_order_id, Some(coid));
+            assert_eq!(report.venue_order_id, VenueOrderId::from("101"));
+            assert!(client.allows_instrument(report.instrument_id));
+            assert_eq!(report.order_status, OrderStatus::Accepted);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outside execution product scope")
+            );
+        }
+        server.abort();
+    }
 
     #[rstest]
     #[case(10_000, 9_999, false)]
@@ -4757,7 +5218,7 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum RetryFailure {
         Transport,
         Timeout,
@@ -4973,7 +5434,7 @@ mod tests {
                 "type": "order",
                 "data": {
                     "statuses": [{
-                        "filled": {"totalSz": "0.5", "avgPx": "1.2345", "oid": 778899}
+                        "filled": {"totalSz": "0.5", "avgPx": "1.2345", "oid": 778_899}
                     }]
                 }
             }
@@ -5461,8 +5922,8 @@ mod tests {
                 .raw_symbol(raw_symbol)
                 .asset_class(AssetClass::Alternative)
                 .currency(usdh)
-                .activation_ns(Default::default())
-                .expiration_ns(Default::default())
+                .activation_ns(UnixNanos::default())
+                .expiration_ns(UnixNanos::default())
                 .price_precision(4)
                 .size_precision(2)
                 .price_increment(Price::from("0.0001"))
@@ -5904,7 +6365,7 @@ mod tests {
             json!({
                 "order": {
                     "coin": "BTC", "side": "A", "limitPx": "58800.0", "sz": "0.0",
-                    "oid": 900000001_u64, "timestamp": 1700000000000_u64,
+                    "oid": 900_000_001_u64, "timestamp": 1_700_000_000_000_u64,
                     "triggerCondition": "Price below 59500", "isTrigger": true,
                     "triggerPx": "59500.0", "children": [], "isPositionTpsl": true,
                     "reduceOnly": true, "orderType": "Stop Market", "origSz": "0.0", "tif": null,
@@ -5916,8 +6377,8 @@ mod tests {
         };
         json!([
             filled_stop_row(),
-            trigger_row("triggered", 1700000600000),
-            trigger_row("open", 1700000000000),
+            trigger_row("triggered", 1_700_000_600_000),
+            trigger_row("open", 1_700_000_000_000),
         ])
     }
 
@@ -5925,14 +6386,14 @@ mod tests {
         json!({
             "order": {
                 "coin": "BTC", "side": "A", "limitPx": "58200.0", "sz": "0.0",
-                "oid": 900000001_u64, "timestamp": 1700000600000_u64,
+                "oid": 900_000_001_u64, "timestamp": 1_700_000_600_000_u64,
                 "triggerCondition": "Triggered", "isTrigger": false, "triggerPx": "0.0",
                 "children": [], "isPositionTpsl": true, "reduceOnly": true,
                 "orderType": "Stop Market", "origSz": "0.02", "tif": "Gtc",
                 "cloid": "0x00000000000000000000000000000a01"
             },
             "status": "filled",
-            "statusTimestamp": 1700000600000_u64
+            "statusTimestamp": 1_700_000_600_000_u64
         })
     }
 
@@ -6069,14 +6530,14 @@ mod tests {
             json!({
                 "order": {
                     "coin": "BTC", "side": "A", "limitPx": "60100.0", "sz": sz,
-                    "oid": 900000002_u64, "timestamp": 1700001000000_u64,
+                    "oid": 900_000_002_u64, "timestamp": 1_700_001_000_000_u64,
                     "triggerCondition": "N/A", "isTrigger": false, "triggerPx": "0.0",
                     "children": [], "isPositionTpsl": false, "reduceOnly": false,
                     "orderType": "Limit", "origSz": "0.015", "tif": "Ioc",
                     "cloid": "0x00000000000000000000000000000a02"
                 },
                 "status": status,
-                "statusTimestamp": 1700001000000_u64
+                "statusTimestamp": 1_700_001_000_000_u64
             })
         };
 

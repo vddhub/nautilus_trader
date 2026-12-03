@@ -50,6 +50,7 @@ use crate::{
     types::{
         Price, Quantity,
         fixed::FIXED_PRECISION,
+        price::ERROR_PRICE,
         quantity::{QUANTITY_RAW_MAX, QuantityRaw},
     },
 };
@@ -1713,6 +1714,38 @@ fn test_book_update_trade_tick_l1() {
 }
 
 #[rstest]
+#[case::zero_size(
+    Price::from("11.000"),
+    Quantity::zero(3),
+    "invalid `Quantity` for 'size' not positive, was 0.000"
+)]
+#[case::sentinel_price(ERROR_PRICE, Quantity::from("2.000"), "trade price must be valid")]
+fn test_book_update_trade_rejects_invalid_input(
+    #[case] price: Price,
+    #[case] size: Quantity,
+    #[case] expected_error: &str,
+) {
+    let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
+    let mut book = OrderBook::new(instrument_id, BookType::L1_MBP);
+    let initial_price = Price::from("10.000");
+    let initial_size = Quantity::from("1.000");
+    let initial_ts = UnixNanos::from(9);
+    book.update_trade(initial_price, initial_size, initial_ts)
+        .unwrap();
+
+    let result = book.update_trade(price, size, 10.into());
+
+    assert_eq!(result.unwrap_err().to_string(), expected_error);
+    assert_eq!(book.best_bid_price(), Some(initial_price));
+    assert_eq!(book.best_ask_price(), Some(initial_price));
+    assert_eq!(book.best_bid_size(), Some(initial_size));
+    assert_eq!(book.best_ask_size(), Some(initial_size));
+    assert_eq!(book.ts_last, initial_ts);
+    assert_eq!(book.sequence, 1);
+    assert_eq!(book.update_count, 1);
+}
+
+#[rstest]
 #[case::l2_mbp(BookType::L2_MBP)]
 #[case::l3_mbo(BookType::L3_MBO)]
 fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
@@ -1744,6 +1777,14 @@ fn test_book_update_ticks_reject_non_l1_book(#[case] book_type: BookType) {
     assert_eq!(
         book.update_trade_tick(&trade),
         Err(InvalidBookOperation::Update(book_type))
+    );
+    assert_eq!(
+        book.update_trade(trade.price, trade.size, trade.ts_event),
+        Err(CorrectnessError::PredicateViolation {
+            message: format!(
+                "Invalid book operation: cannot update with tick for {book_type} book"
+            ),
+        })
     );
     assert_eq!(book.sequence, 0);
     assert_eq!(book.ts_last, 0);
@@ -7390,7 +7431,7 @@ fn test_own_book_group_with_status_and_buffer() {
     let mut own_book = OwnOrderBook::new(instrument_id);
 
     // Current time is 1000 ns
-    let now = 1000u64;
+    let now = 1000_u64;
 
     // Add orders with different acceptance times
     let own_recent = OwnBookOrder::new(
@@ -7942,16 +7983,16 @@ fn own_book_order_spec_strategy(
     // Weight the minimum so zero-size removals are not left to a 1-in-5001 draw
     let size_cents = prop_oneof![
         1 => Just(min_size_cents),
-        9 => min_size_cents..=5_000u16,
+        9 => min_size_cents..=5_000_u16,
     ];
 
     (
-        0u8..32,
+        0_u8..32,
         own_order_side_strategy(),
-        1u16..=max_price_cents,
+        1_u16..=max_price_cents,
         size_cents,
         own_order_status_strategy(),
-        0u16..=2_000u16,
+        0_u16..=2_000_u16,
     )
         .prop_map(|(id, side, price_cents, size_cents, status, ts_accepted)| {
             OwnBookOrderSpec {
@@ -7966,7 +8007,7 @@ fn own_book_order_spec_strategy(
 }
 
 fn own_book_order_key_strategy() -> impl Strategy<Value = OwnBookOrderKey> {
-    (0u8..32, own_order_side_strategy()).prop_map(|(id, side)| OwnBookOrderKey { id, side })
+    (0_u8..32, own_order_side_strategy()).prop_map(|(id, side)| OwnBookOrderKey { id, side })
 }
 
 fn own_book_operation_strategy() -> impl Strategy<Value = OwnBookOperation> {
@@ -7974,7 +8015,7 @@ fn own_book_operation_strategy() -> impl Strategy<Value = OwnBookOperation> {
         6 => own_book_order_spec_strategy(1, 10_000).prop_map(OwnBookOperation::Add),
         5 => own_book_order_spec_strategy(0, 10_000).prop_map(OwnBookOperation::Update),
         4 => own_book_order_key_strategy().prop_map(OwnBookOperation::Delete),
-        2 => prop::collection::vec(0u8..32, 0..32).prop_map(OwnBookOperation::Audit),
+        2 => prop::collection::vec(0_u8..32, 0..32).prop_map(OwnBookOperation::Audit),
         1 => Just(OwnBookOperation::Clear),
     ]
 }
@@ -8382,16 +8423,18 @@ fn test_own_book_with_operations(operations: Vec<OwnBookOperation>) {
 
 #[rstest]
 fn prop_test_own_book_operations_preserve_indexes_and_quantities() {
-    proptest!(|(operations in prop::collection::vec(own_book_operation_strategy(), 1..=80))| {
+    let max_operations = book_proptest_max_len(80);
+    proptest!(|(operations in prop::collection::vec(own_book_operation_strategy(), 1..=max_operations))| {
         test_own_book_with_operations(operations);
     });
 }
 
 #[rstest]
 fn prop_test_own_book_audit_open_orders_keeps_only_valid_ids() {
+    let max_orders = book_proptest_max_len(64);
     proptest!(|(
-        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=64),
-        open_ids in prop::collection::vec(0u8..32, 0..32),
+        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=max_orders),
+        open_ids in prop::collection::vec(0_u8..32, 0..32),
     )| {
         let instrument_id = InstrumentId::from("TEST.VENUE");
         let mut book = OwnOrderBook::new(instrument_id);
@@ -8414,8 +8457,9 @@ fn prop_test_own_book_audit_open_orders_keeps_only_valid_ids() {
 
 #[rstest]
 fn prop_test_own_book_grouped_filtered_quantities_match_reference() {
+    let max_orders = book_proptest_max_len(64);
     proptest!(|(
-        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=64),
+        specs in prop::collection::vec(own_book_order_spec_strategy(1, 10_000), 1..=max_orders),
     )| {
         let instrument_id = InstrumentId::from("TEST.VENUE");
         let mut book = OwnOrderBook::new(instrument_id);
@@ -8431,11 +8475,13 @@ fn prop_test_own_book_grouped_filtered_quantities_match_reference() {
 
 #[rstest]
 fn prop_test_order_book_filtered_views_match_reference() {
+    let max_levels = book_proptest_max_len(24);
+    let max_orders = book_proptest_max_len(48);
     proptest!(|(
-        public_bids in prop::collection::btree_map(1u16..=200, 1u16..=5_000, 0..=24),
-        public_asks in prop::collection::btree_map(1u16..=200, 1u16..=5_000, 0..=24),
-        specs in prop::collection::vec(own_book_order_spec_strategy(1, 200), 0..=48),
-        depth in prop::option::of(1usize..=12),
+        public_bids in prop::collection::btree_map(1_u16..=200, 1_u16..=5_000, 0..=max_levels),
+        public_asks in prop::collection::btree_map(1_u16..=200, 1_u16..=5_000, 0..=max_levels),
+        specs in prop::collection::vec(own_book_order_spec_strategy(1, 200), 0..=max_orders),
+        depth in prop::option::of(1_usize..=12),
         group_size in prop::sample::select(vec![
             dec!(0.01),
             dec!(0.05),
@@ -8449,7 +8495,7 @@ fn prop_test_order_book_filtered_views_match_reference() {
         ),
         time_filter in prop_oneof![
             Just((None, None)),
-            (prop::option::of(0u64..=1_000), 0u64..=3_000)
+            (prop::option::of(0_u64..=1_000), 0_u64..=3_000)
                 .prop_map(|(buffer_ns, now)| (buffer_ns, Some(now))),
         ],
     )| {
@@ -8518,9 +8564,10 @@ fn prop_test_order_book_filtered_views_match_reference() {
 
 #[rstest]
 fn prop_test_own_book_combined_with_opposite_transforms_orders() {
+    let max_orders = book_proptest_max_len(32);
     proptest!(|(
-        own_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=32),
-        opposite_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=32),
+        own_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=max_orders),
+        opposite_specs in prop::collection::vec(own_book_order_spec_strategy(1, 99), 0..=max_orders),
     )| {
         let instrument_id = InstrumentId::from("YES.TEST");
         let opposite_instrument_id = InstrumentId::from("NO.TEST");
@@ -8603,21 +8650,21 @@ fn price_strategy() -> impl Strategy<Value = Price> {
 
     // For precision P, raw values must be multiples of 10^(FIXED_PRECISION - P)
     // Generate a base value and multiply by the scale to ensure valid raw values
-    let scale_prec2 = PriceRaw::from(10i64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
-    let scale_prec8 = PriceRaw::from(10i64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
+    let scale_prec2 = PriceRaw::from(10_i64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
+    let scale_prec8 = PriceRaw::from(10_i64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
 
     prop_oneof![
         // Normal positive prices (precision 2): 0.01 to 100.00
-        (1i64..=10000i64)
+        (1_i64..=10000_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec2, 2)),
         // Very small prices (precision 8): 0.00000001 to 0.00000100
-        (1i64..=100i64)
+        (1_i64..=100_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec8, 8)),
         // Large prices (precision 2): 100.00 to 10000.00
-        (10000i64..=1_000_000_i64)
+        (10000_i64..=1_000_000_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec2, 2)),
         // Negative prices for options/spreads (precision 2)
-        (-10000i64..=-1i64)
+        (-10000_i64..=-1_i64)
             .prop_map(move |base| Price::from_raw(PriceRaw::from(base) * scale_prec2, 2)),
     ]
 }
@@ -8626,18 +8673,18 @@ fn quantity_strategy() -> impl Strategy<Value = Quantity> {
     use crate::types::{fixed::FIXED_PRECISION, quantity::QuantityRaw};
 
     // For precision P, raw values must be multiples of 10^(FIXED_PRECISION - P)
-    let scale_prec2 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
-    let scale_prec8 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
+    let scale_prec2 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 2))); // 10^7
+    let scale_prec8 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 8))); // 10^1
 
     prop_oneof![
         // Normal quantities (precision 2): 0.01 to 100.00
-        (1u64..=10000u64)
+        (1_u64..=10000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2)),
         // Small quantities (precision 8): 0.00000001 to 0.00000100
-        (1u64..=100u64)
+        (1_u64..=100_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec8, 8)),
         // Large quantities (precision 2): 100.00 to 10000.00
-        (10000u64..=1_000_000_u64)
+        (10000_u64..=1_000_000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2)),
     ]
 }
@@ -8671,20 +8718,20 @@ fn positive_quantity_strategy() -> impl Strategy<Value = Quantity> {
     use crate::types::{fixed::FIXED_PRECISION, quantity::QuantityRaw};
 
     // For precision P, raw values must be multiples of 10^(FIXED_PRECISION - P)
-    let scale_prec2 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 2)));
-    let scale_prec3 = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 3)));
+    let scale_prec2 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 2)));
+    let scale_prec3 = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 3)));
 
     prop_oneof![
         // Small positive quantities (precision 2): 0.01 to 10.00
-        (1u64..=1000u64)
+        (1_u64..=1000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2))
             .prop_filter("quantity must be positive", Quantity::is_positive),
         // Medium positive quantities (precision 3): 1.000 to 100.000
-        (1000u64..=100_000_u64)
+        (1000_u64..=100_000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec3, 3))
             .prop_filter("quantity must be positive", Quantity::is_positive),
         // Large positive quantities (precision 2): 100.00 to 10000.00
-        (10000u64..=1_000_000_u64)
+        (10000_u64..=1_000_000_u64)
             .prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * scale_prec2, 2))
             .prop_filter("quantity must be positive", Quantity::is_positive),
     ]
@@ -8706,9 +8753,11 @@ fn orderbook_operation_strategy() -> impl Strategy<Value = OrderBookOperation> {
 }
 
 fn orderbook_test_strategy() -> impl Strategy<Value = (BookType, Vec<OrderBookOperation>)> {
+    let max_operations = book_proptest_max_len(100);
+
     (
         prop::sample::select(vec![BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO]),
-        prop::collection::vec(orderbook_operation_strategy(), 10..=100),
+        prop::collection::vec(orderbook_operation_strategy(), 10..=max_operations),
     )
 }
 
@@ -8842,7 +8891,7 @@ fn sanitize_operations(
 fn test_orderbook_with_operations(book_type: BookType, operations: Vec<OrderBookOperation>) {
     let instrument_id = InstrumentId::from("TEST.VENUE");
     let mut book = OrderBook::new(instrument_id, book_type);
-    let mut last_sequence = 0u64;
+    let mut last_sequence = 0_u64;
 
     // Sanitize operations to ensure semantic validity
     let operations = sanitize_operations(operations, book_type);
@@ -9171,24 +9220,24 @@ fn l1_operation_strategy() -> impl Strategy<Value = L1Operation> {
     use crate::types::{fixed::FIXED_PRECISION, price::PriceRaw, quantity::QuantityRaw};
 
     // For precision 2, raw values must be multiples of 10^(FIXED_PRECISION - 2)
-    let price_scale = PriceRaw::from(10i64.pow(u32::from(FIXED_PRECISION - 2)));
-    let qty_scale = QuantityRaw::from(10u64.pow(u32::from(FIXED_PRECISION - 2)));
+    let price_scale = PriceRaw::from(10_i64.pow(u32::from(FIXED_PRECISION - 2)));
+    let qty_scale = QuantityRaw::from(10_u64.pow(u32::from(FIXED_PRECISION - 2)));
 
     prop_oneof![
         7 => {
             // Use consistent precision for quotes: 0.01 to 100.00
             (
-                (1i64..=10000i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
-                (1u64..=10000u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
-                (1i64..=10000i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
-                (1u64..=10000u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
+                (1_i64..=10000_i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
+                (1_u64..=10000_u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
+                (1_i64..=10000_i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
+                (1_u64..=10000_u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
             ).prop_map(|(bid_price, bid_size, ask_price, ask_size)| {
                 L1Operation::QuoteUpdate(bid_price, bid_size, ask_price, ask_size)
             })
         },
         3 => (
-            (1i64..=10000i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
-            (1u64..=10000u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
+            (1_i64..=10000_i64).prop_map(move |base| Price::from_raw(PriceRaw::from(base) * price_scale, 2)),
+            (1_u64..=10000_u64).prop_map(move |base| Quantity::from_raw(QuantityRaw::from(base) * qty_scale, 2)),
             prop::sample::select(vec![AggressorSide::Buy, AggressorSide::Sell])
         ).prop_map(|(price, size, aggressor)| {
             L1Operation::TradeUpdate(price, size, aggressor)
@@ -9267,9 +9316,14 @@ fn test_l1_book_with_operations(operations: Vec<L1Operation>) {
 
 #[rstest]
 fn prop_test_l1_book_operations() {
-    proptest!(|(operations in prop::collection::vec(l1_operation_strategy(), 5..=50))| {
+    let max_operations = book_proptest_max_len(50);
+    proptest!(|(operations in prop::collection::vec(l1_operation_strategy(), 5..=max_operations))| {
         test_l1_book_with_operations(operations);
     });
+}
+
+fn book_proptest_max_len(native: usize) -> usize {
+    if cfg!(miri) { native.min(16) } else { native }
 }
 
 #[rstest]
@@ -10280,7 +10334,7 @@ fn test_deltas_to_quotes_emits_on_two_sided_book() {
     assert_eq!(quotes.len(), 1);
     assert_eq!(quotes[0].bid_price, Price::from("99.00"));
     assert_eq!(quotes[0].ask_price, Price::from("101.00"));
-    assert_eq!(quotes[0].ts_event, UnixNanos::from(2000u64));
+    assert_eq!(quotes[0].ts_event, UnixNanos::from(2000_u64));
 }
 
 #[rstest]
@@ -10573,10 +10627,10 @@ fn test_deltas_to_quotes_preserves_timestamps() {
 
     let quotes = OrderBook::deltas_to_quotes(BookType::L3_MBO, &deltas);
 
-    assert_eq!(quotes[0].ts_event, UnixNanos::from(200_000u64));
-    assert_eq!(quotes[0].ts_init, UnixNanos::from(200_000u64));
-    assert_eq!(quotes[1].ts_event, UnixNanos::from(300_000u64));
-    assert_eq!(quotes[1].ts_init, UnixNanos::from(300_000u64));
+    assert_eq!(quotes[0].ts_event, UnixNanos::from(200_000_u64));
+    assert_eq!(quotes[0].ts_init, UnixNanos::from(200_000_u64));
+    assert_eq!(quotes[1].ts_event, UnixNanos::from(300_000_u64));
+    assert_eq!(quotes[1].ts_init, UnixNanos::from(300_000_u64));
 }
 
 #[rstest]

@@ -77,14 +77,14 @@ const POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE: u32 = 1;
 const POOL_EVENT_SYNC_VERSION: u32 = POOL_EVENT_SYNC_VERSION_PROTOCOL_FEE;
 // Block-scoped RPC snapshots include the whole block, so same-block replay must skip every log.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventFamily {
     name: &'static str,
     signature: String,
     introduced_version: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEventSyncRange {
     from_block: u64,
     families: Vec<PoolEventFamily>,
@@ -104,7 +104,7 @@ pub struct BlockchainDataClientCore {
     pub cache: BlockchainCache,
     /// Interface for interacting with ERC20 token contracts.
     tokens: Erc20Contract,
-    /// Interface for interacting with UniswapV3 pool contracts.
+    /// Interface for interacting with `UniswapV3` pool contracts.
     univ3_pool: UniswapV3PoolContract,
     /// Client for the HyperSync data indexing service.
     pub hypersync_client: HyperSyncClient,
@@ -119,7 +119,7 @@ pub struct BlockchainDataClientCore {
 }
 
 /// Outcome of validating a pool snapshot against on-chain state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotValidation {
     /// Hydrated from chain and matched the profiler state.
     OnChain,
@@ -406,11 +406,6 @@ impl BlockchainDataClientCore {
             total_blocks.separate_with_commas()
         );
 
-        // Enable performance settings for sync operations
-        if let Err(e) = self.cache.toggle_performance_settings(true).await {
-            log::warn!("Failed to enable performance settings: {e}");
-        }
-
         let blocks_stream = self
             .hypersync_client
             .request_blocks_stream(from_block, Some(to_block))
@@ -471,11 +466,6 @@ impl BlockchainDataClientCore {
         };
 
         sync_result?;
-
-        // Restore default safe settings after sync completion
-        if let Err(e) = self.cache.toggle_performance_settings(false).await {
-            log::warn!("Failed to restore default settings: {e}");
-        }
 
         Ok(())
     }
@@ -1954,7 +1944,7 @@ impl BlockchainDataClientCore {
     /// Validates a pool profiler's state against on-chain data for accuracy verification.
     ///
     /// This method performs integrity checking by comparing the profiler's internal state
-    /// (positions, ticks, liquidity) with the actual on-chain smart contract state. For UniswapV3
+    /// (positions, ticks, liquidity) with the actual on-chain smart contract state. For `UniswapV3`
     /// pools, it fetches current on-chain data and verifies that the profiler's tracked state matches.
     /// Returns [`SnapshotValidation::OnChain`] when the profiler matches on-chain state,
     /// [`SnapshotValidation::Invalid`] when it does not, and [`SnapshotValidation::Replay`] when the
@@ -1969,7 +1959,7 @@ impl BlockchainDataClientCore {
     ///
     /// # Panics
     ///
-    /// Panics if the profiler does not have a last_processed_event when already_validated is true.
+    /// Panics if the profiler does not have a `last_processed_event` when `already_validated` is true.
     pub async fn check_snapshot_validity(
         &self,
         profiler: &PoolProfiler,

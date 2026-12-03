@@ -44,10 +44,11 @@ use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderEmulated, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
-        OrderModifyDenied, OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate,
-        OrderRejected, OrderReleased, OrderSubmitted, OrderTriggered, OrderUpdated,
-        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
+        OrderDeniedCode, OrderDeniedReason, OrderEmulated, OrderEventAny, OrderExpired,
+        OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied, OrderModifyRejected,
+        OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderReleased, OrderSubmitted,
+        OrderTriggered, OrderUpdated, PositionChanged, PositionClosed, PositionEvent,
+        PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -242,7 +243,8 @@ pub trait Strategy: DataActor {
         };
 
         if should_deny {
-            self.deny_order_list(&orders, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+            let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
+            self.deny_order_list(&orders, Ustr::from(code.as_ref()));
             return Ok(());
         }
 
@@ -1112,12 +1114,12 @@ pub trait Strategy: DataActor {
             && local_count == 0
             && algo_count == 0
         {
-            let side_str = order_side.map(|s| format!(" {s}")).unwrap_or_default();
+            let side_str = order_side.map_or_default(|s| format!(" {s}"));
             log::info!("No {instrument_id} open, emulated, or inflight{side_str} orders to cancel");
             return Ok(());
         }
 
-        let side_str = order_side.map(|s| format!(" {s}")).unwrap_or_default();
+        let side_str = order_side.map_or_default(|s| format!(" {s}"));
 
         if open_count > 0 {
             log::info!(
@@ -1161,8 +1163,13 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, a required instrument is not cached,
-    /// or position closing fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - A required instrument is not cached.
+    /// - The closing quantity cannot be aligned to the instrument size increment.
+    /// - Market order validation fails for a position that requires a close order.
+    ///   [`TimeInForce::Gtd`] fails before any close order is submitted.
+    /// - A closing order cannot be submitted.
     #[expect(clippy::too_many_arguments)]
     fn close_position(
         &mut self,
@@ -1193,7 +1200,7 @@ pub trait Strategy: DataActor {
             return Ok(());
         };
 
-        let order = core.order_factory().market(
+        let order = core.order_factory().try_market(
             position.instrument_id,
             closing_side,
             quantity,
@@ -1204,7 +1211,7 @@ pub trait Strategy: DataActor {
             None,
             tags,
             None,
-        );
+        )?;
 
         self.submit_order(order, Some(position.id), client_id, params)
     }
@@ -1216,8 +1223,13 @@ pub trait Strategy: DataActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the strategy is not registered, a required instrument is not cached,
-    /// or position closing fails.
+    /// Returns an error if:
+    /// - The strategy is not registered.
+    /// - A required instrument is not cached.
+    /// - The closing quantity cannot be aligned to the instrument size increment.
+    /// - Market order validation fails for a position that requires a close order.
+    ///   [`TimeInForce::Gtd`] fails before any close order is submitted.
+    /// - A closing order cannot be submitted.
     #[expect(clippy::too_many_arguments)]
     fn close_all_positions(
         &mut self,
@@ -1245,7 +1257,7 @@ pub trait Strategy: DataActor {
             position_side,
         );
 
-        let side_str = position_side.map(|s| format!(" {s}")).unwrap_or_default();
+        let side_str = position_side.map_or_default(|s| format!(" {s}"));
 
         if positions_open.is_empty() {
             log::info!("No {instrument_id} open{side_str} positions to close");
@@ -1280,7 +1292,7 @@ pub trait Strategy: DataActor {
                 continue;
             };
 
-            let order = core.order_factory().market(
+            let order = core.order_factory().try_market(
                 pos_instrument_id,
                 closing_side,
                 quantity,
@@ -1291,7 +1303,7 @@ pub trait Strategy: DataActor {
                 None,
                 tags.clone(),
                 None,
-            );
+            )?;
 
             self.submit_order(order, Some(pos_id), client_id, params.clone())?;
         }
@@ -1504,6 +1516,7 @@ pub trait Strategy: DataActor {
                 }
                 OrderManagerAction::ModifyLocalQuantity { order, quantity } => {
                     let client_order_id = order.client_order_id();
+
                     if let Err(e) =
                         self.modify_order(client_order_id, Some(quantity), None, None, None, None)
                     {
@@ -2441,7 +2454,8 @@ where
     }
 
     if should_deny_for_market_exit {
-        strategy.deny_order(order, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+        let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
+        strategy.deny_order(order, Ustr::from(code.as_ref()));
         return Ok(());
     }
 
@@ -2636,8 +2650,8 @@ mod tests {
         component::{Component, deregister_component, register_component_actor},
         enums::ComponentState,
         logging::{
-            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-            take_shutdown_on_error_trigger,
+            arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+            take_shutdown_on_error_trigger, writer::FileWriterConfig,
         },
         msgbus::{
             self, MessagingSwitchboard, TypedHandler, TypedIntoHandler,
@@ -2681,7 +2695,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::nautilus_strategy;
+    use crate::{cache_database::FailNthAddOrderDatabase, nautilus_strategy};
 
     #[derive(Debug)]
     struct TestStrategy {
@@ -4531,6 +4545,125 @@ mod tests {
             OrderEventAny::Initialized(orders[1].init_event().clone())
         );
         assert_eq!(timeline.borrow().as_slice(), &["init1", "init2", "command"]);
+    }
+
+    #[rstest]
+    fn test_submission_persistence_failure_does_not_block_dispatch(
+        #[values(false, true)] fail_position_index: bool,
+        #[values(false, true)] list: bool,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let (database, control) = FailNthAddOrderDatabase::create();
+        let cache_rc = strategy.core.cache_rc();
+        cache_rc.borrow_mut().set_database(Box::new(database));
+
+        let order_count = if list { 2 } else { 1 };
+        if fail_position_index {
+            control.set_fail_index_order_position_on(Some(order_count));
+        } else {
+            control.set_fail_add_order_on(Some(order_count));
+        }
+
+        let position_id = PositionId::from("P-LIST-RETRY");
+        let client_id = ClientId::from("EXEC-LIST-RETRY");
+        let order_list_id = OrderListId::from("OL-LIST-RETRY");
+        let mut orders = vec![
+            make_initialized_market_order("O-LIST-RETRY-001"),
+            make_initialized_market_order("O-LIST-RETRY-002"),
+        ];
+
+        orders.truncate(order_count);
+        if list {
+            for order in &mut orders {
+                order.set_order_list_id(order_list_id);
+            }
+        }
+
+        let topic = format!("events.order.{}", orders[0].strategy_id());
+        let (event_handler, event_messages): (_, TypedMessageSavingHandler<OrderEventAny>) =
+            get_typed_message_saving_handler(Some(Ustr::from("events.order.list_retry")));
+        let (risk_handler, risk_messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("risk.list_retry")));
+        msgbus::subscribe_order_events(topic.clone().into(), event_handler.clone(), None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            risk_handler,
+        );
+
+        if list {
+            strategy
+                .submit_order_list(orders.clone(), Some(position_id), Some(client_id), None)
+                .unwrap();
+        } else {
+            strategy
+                .submit_order(orders[0].clone(), Some(position_id), Some(client_id), None)
+                .unwrap();
+        }
+
+        msgbus::unsubscribe_order_events(topic.into(), &event_handler);
+
+        let cache = cache_rc.borrow();
+        assert_eq!(control.calls(), (order_count, order_count));
+        assert_eq!(
+            cache.order_lists(None, None, None, None).len(),
+            usize::from(list)
+        );
+
+        if list {
+            assert_eq!(
+                cache.order_list(&order_list_id).unwrap().client_order_ids,
+                orders
+                    .iter()
+                    .map(Order::client_order_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        for order in &orders {
+            let cached = cache.order(&order.client_order_id()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&*cached).unwrap(),
+                serde_json::to_value(order).unwrap()
+            );
+            assert_eq!(
+                cache.position_id(&order.client_order_id()),
+                Some(&position_id)
+            );
+            assert_eq!(cache.client_id(&order.client_order_id()), Some(&client_id));
+        }
+
+        assert_eq!(cache.orders_for_position(&position_id).len(), order_count);
+        assert_eq!(
+            event_messages.get_messages(),
+            orders
+                .iter()
+                .map(|order| OrderEventAny::Initialized(order.init_event().clone()))
+                .collect::<Vec<_>>()
+        );
+        let commands = risk_messages.get_messages();
+        assert_eq!(commands.len(), 1);
+
+        match (&commands[0], list) {
+            (TradingCommand::SubmitOrderList(command), true) => {
+                assert_eq!(command.order_list.id, order_list_id);
+                assert_eq!(command.position_id, Some(position_id));
+                assert_eq!(command.client_id, Some(client_id));
+                assert_eq!(
+                    command.order_inits,
+                    orders
+                        .iter()
+                        .map(|order| order.init_event().clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+            (TradingCommand::SubmitOrder(command), false) => {
+                assert_eq!(command.position_id, Some(position_id));
+                assert_eq!(command.client_id, Some(client_id));
+                assert_eq!(command.order_init, orders[0].init_event().clone());
+            }
+            _ => panic!("unexpected submission command"),
+        }
     }
 
     #[rstest]
@@ -8320,7 +8453,11 @@ mod tests {
         let OrderEventAny::Denied(denied) = &event_messages[1] else {
             panic!("expected OrderDenied event");
         };
-        assert_eq!(denied.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+
+        assert_eq!(
+            denied.reason,
+            Ustr::from(&OrderDeniedReason::MarketExitInProgress.to_string())
+        );
     }
 
     #[rstest]
@@ -8329,6 +8466,7 @@ mod tests {
         register_strategy(&mut strategy);
         start_strategy(&mut strategy);
         strategy.core.is_exiting = true;
+        let reason = Ustr::from(&OrderDeniedReason::MarketExitInProgress.to_string());
 
         let orders = vec![
             make_initialized_market_order("O-20250208-LIST-DENY-001"),
@@ -8354,14 +8492,14 @@ mod tests {
                         timeline.borrow_mut().push("init2");
                     }
                     OrderEventAny::Denied(e) if e.client_order_id == client_order_id1 => {
-                        assert_eq!(e.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+                        assert_eq!(e.reason, reason);
                         let cache = cache_rc.borrow();
                         let cached_order = cache.order(&client_order_id1).unwrap();
                         assert_eq!(cached_order.status(), OrderStatus::Denied);
                         timeline.borrow_mut().push("denied1");
                     }
                     OrderEventAny::Denied(e) if e.client_order_id == client_order_id2 => {
-                        assert_eq!(e.reason, Ustr::from("MARKET_EXIT_IN_PROGRESS"));
+                        assert_eq!(e.reason, reason);
                         let cache = cache_rc.borrow();
                         let cached_order = cache.order(&client_order_id2).unwrap();
                         assert_eq!(cached_order.status(), OrderStatus::Denied);
@@ -8409,8 +8547,7 @@ mod tests {
         assert!(matches!(
             &event_messages[1],
             OrderEventAny::Denied(e)
-                if e.client_order_id == client_order_id1
-                    && e.reason == Ustr::from("MARKET_EXIT_IN_PROGRESS")
+                if e.client_order_id == client_order_id1 && e.reason == reason
         ));
         assert_eq!(
             event_messages[2],
@@ -8419,8 +8556,7 @@ mod tests {
         assert!(matches!(
             &event_messages[3],
             OrderEventAny::Denied(e)
-                if e.client_order_id == client_order_id2
-                    && e.reason == Ustr::from("MARKET_EXIT_IN_PROGRESS")
+                if e.client_order_id == client_order_id2 && e.reason == reason
         ));
         assert_eq!(
             timeline.borrow().as_slice(),
@@ -8691,8 +8827,8 @@ mod tests {
         let _guard = init_logging(
             TraderId::from("TRADER-001"),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         let mut strategy = create_test_strategy();

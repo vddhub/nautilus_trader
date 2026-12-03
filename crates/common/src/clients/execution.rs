@@ -164,8 +164,8 @@ pub trait ExecutionClient {
 
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
-    /// Single-venue clients should use the default behavior. Routing brokers can
-    /// override this when their client venue identifies the broker rather than
+    /// Single-venue clients should use the default behavior. Routing execution providers can
+    /// override this when their client venue identifies the provider rather than
     /// the instrument's exchange venue.
     fn handles_order_venue(&self, venue: Venue) -> bool {
         self.venue() == venue
@@ -482,10 +482,9 @@ pub trait ExecutionClient {
         // Default no-op implementation
     }
 
-    /// Handles an instrument update received via the message bus.
+    /// Applies an explicitly supplied instrument definition to the client's local state.
     ///
-    /// Exec clients that need live instrument updates (e.g. for internal maps)
-    /// can override this to process instruments for their venue.
+    /// Clients with local instrument state subscribe to the message bus for live updates.
     fn on_instrument(&mut self, _instrument: InstrumentAny) {
         // Default no-op
     }

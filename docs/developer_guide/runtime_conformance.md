@@ -23,25 +23,30 @@ distinguish venue evidence from local policy resolution. In the Rust live execut
 
 - **Submitted orders**: The manager generates a rejection with reason `INFLIGHT_TIMEOUT` when
   submission retention does not apply.
-- **Pending updates and cancellations**: The manager generates `OrderCanceled` unless the order was
-  never accepted and requires retention.
+- **Pending updates and cancellations**: Under `SubmissionRecoveryPolicy::ResolveLocally`, the manager
+  generates `OrderCanceled` with reason `INFLIGHT_TIMEOUT` unless the order was never accepted and
+  requires retention. Under `SubmissionRecoveryPolicy::RetainUnresolved`, the manager generates
+  `OrderCancelRejected` or `OrderModifyRejected` with reason `INFLIGHT_TIMEOUT` for an accepted order,
+  which restores its status from before the command.
 
 These events carry `reconciliation=true`. The manager retains unacknowledged orders under
 `SubmissionRecoveryPolicy::RetainUnresolved` or when the order's client returns `true` from
 `retain_unresolved_submissions`.
 
-- **Implementation**: [Execution manager](../../crates/live/src/execution/manager.rs),
+- **Implementation**: [Execution manager](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/execution/manager.rs),
   `check_inflight_orders`, `register_submission_retention`, `submission_is_retained`, and
   `resolve_missing_order`.
-- **Representative checks**: [Manager integration tests](../../crates/live/tests/integration/manager.rs),
+- **Representative checks**: [Inflight tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/execution/manager/inflight.rs)
+  and [submission recovery tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/execution/manager/submission.rs),
   `test_inflight_order_generates_rejection_after_max_retries`,
   `test_retained_submission_survives_recovery_and_accepts_late_evidence`,
   `test_check_open_orders_submitted_missing_at_venue_obeys_recovery_policy`,
-  `test_inflight_pending_update_generates_canceled`, and
-  `test_inflight_pending_cancel_generates_canceled`.
+  `test_inflight_pending_update_generates_canceled`,
+  `test_inflight_pending_cancel_generates_canceled`, and
+  `test_inflight_pending_command_restores_status_under_retention`.
 - **Limit**: Retry exhaustion does not establish a venue outcome. The reconciliation flag alone
-  does not distinguish a venue report from a local policy resolution, and `OrderCanceled` has no
-  reason field. Consumers need the associated inputs and logs to retain that distinction.
+  does not distinguish a venue report from a local policy resolution, and `OrderCanceled.reason` can
+  be unset. Consumers need the associated inputs and logs to retain that distinction.
 
 ## Callback ordering and ownership
 
@@ -69,13 +74,13 @@ reject queued delivery with standalone startup before admitting callbacks. That 
 
 - **Implementation**:
 
-  | Source                                                       | Symbols                                              |
-  | ------------------------------------------------------------ | ---------------------------------------------------- |
-  | [Dispatch](../../crates/common/src/actor/dispatch.rs)        | `PublicationScope` and `drain`.                      |
-  | [Allocation access](../../crates/common/src/actor/access.rs) | `AllocationGuard`.                                   |
-  | [Live bounded drain](../../crates/live/src/dispatch.rs)      | `drain_callbacks` wrapping `actor::drain_callbacks`. |
-  | [Runner](../../crates/live/src/runner.rs)                    | `AsyncRunner::run`.                                  |
-  | [Live node](../../crates/live/src/node/mod.rs)               | `run_with_mode` and `dispose`.                       |
+  | Source                                                                                                                | Symbols                                              |
+  | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+  | [Dispatch](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/actor/dispatch.rs)        | `PublicationScope` and `drain`.                      |
+  | [Allocation access](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/actor/access.rs) | `AllocationGuard`.                                   |
+  | [Live bounded drain](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/dispatch.rs)      | `drain_callbacks` wrapping `actor::drain_callbacks`. |
+  | [Runner](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/runner.rs)                    | `AsyncRunner::run`.                                  |
+  | [Live node](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs)               | `run_with_mode` and `dispose`.                       |
 
 - **Representative checks**:
 
@@ -112,9 +117,9 @@ trader components. A reconciliation error aborts startup. The startup integratio
 order and fill reports through a test execution client. It checks the recovered quantity, price, trade
 identity, commission, position quantity, and terminal status.
 
-- **Implementation**: [Live node](../../crates/live/src/node/mod.rs),
+- **Implementation**: [Live node](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/node/mod.rs),
   `perform_startup_reconciliation` and its callers.
-- **Representative check**: [Node integration tests](../../crates/live/tests/integration/node.rs),
+- **Representative check**: [Node integration tests](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/tests/integration/node.rs),
   `test_live_node_startup_recovers_terminal_fill_exactly`.
 - **Limit**: This check covers report-based startup recovery, not backing-store durability, supervisor
   restart, or arbitrary panic recovery. Reconciliation can be disabled. Event-store replay also skips live
@@ -129,8 +134,8 @@ The [live runner](../concepts/live.md#dispatch-priority-and-overload-behavior) u
 channels. Polling priority does not impose producer backpressure or a queue-depth limit. The private
 callback dispatcher separately enforces retained-count, known-storage, and callback-chain limits.
 
-- **Implementation**: [Runner](../../crates/live/src/runner.rs), `AsyncRunner::new` and `recv`.
-  [Dispatch](../../crates/common/src/actor/dispatch.rs): admission accounting and `drain`.
+- **Implementation**: [Runner](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/live/src/runner.rs), `AsyncRunner::new` and `recv`.
+  [Dispatch](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/actor/dispatch.rs): admission accounting and `drain`.
 - **Representative checks**: `test_recv_processes_system_event_before_command` in the runner
   module checks priority for that channel pair. `event_count_limit_latches_after_exact_capacity`
   and `progress_limit_persists_between_bounded_drains` in the dispatch module check private limits.

@@ -35,7 +35,7 @@ use nautilus_core::{
     AtomicMap, AtomicSet, UUID4, env::get_or_env_var_opt, string::secret::SecretString,
     time::get_atomic_clock_realtime,
 };
-use nautilus_live::{SocketControl, task::TaskGroup};
+use nautilus_live::{SocketControl, book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS, task::TaskGroup};
 use nautilus_model::{
     data::BarType,
     enums::OrderSide,
@@ -80,6 +80,9 @@ use crate::common::{
 /// Authentication timeout in seconds.
 const AUTHENTICATION_TIMEOUT_SECS: u64 = 30;
 
+/// Timeout in seconds for an already-started transport to become active.
+pub(crate) const TRANSPORT_ACTIVE_TIMEOUT_SECS: f64 = 10.0;
+
 type CommandSender = tokio::sync::mpsc::UnboundedSender<HandlerCommand>;
 
 /// WebSocket client for connecting to Deribit.
@@ -104,6 +107,8 @@ pub struct DeribitWebSocketClient {
     mark_price_subs: Arc<AtomicSet<InstrumentId>>,
     index_price_subs: Arc<AtomicSet<InstrumentId>>,
     book_depth_subs: Arc<tokio::sync::Mutex<SubscriptionState>>,
+    book_snapshot_timeout_secs: u64,
+    book_stale_threshold_secs: u64,
     cancellation_token: CancellationToken,
     account_id: Option<AccountId>,
     bars_timestamp_on_close: bool,
@@ -217,6 +222,8 @@ impl DeribitWebSocketClient {
             mark_price_subs: Arc::new(AtomicSet::new()),
             index_price_subs: Arc::new(AtomicSet::new()),
             book_depth_subs: Arc::new(tokio::sync::Mutex::new(SubscriptionState::new('.'))),
+            book_snapshot_timeout_secs: DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS,
+            book_stale_threshold_secs: 120,
             cancellation_token: CancellationToken::new(),
             account_id: None,
             bars_timestamp_on_close: true,
@@ -228,14 +235,29 @@ impl DeribitWebSocketClient {
     }
 
     pub(crate) fn begin_shutdown(&self) {
-        self.handler_tasks.begin_shutdown();
         self.signal.store(true, Ordering::Relaxed);
+        self.handler_tasks.begin_shutdown();
+        self.cancellation_token.cancel();
     }
 
     /// Configures socket state reporting and reconnect control.
     #[must_use]
     pub fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
+        self
+    }
+
+    /// Configures the order book snapshot and stale-feed timers, in seconds.
+    ///
+    /// A zero value disables the corresponding timer.
+    #[must_use]
+    pub fn with_book_timeouts(
+        mut self,
+        snapshot_timeout_secs: u64,
+        stale_threshold_secs: u64,
+    ) -> Self {
+        self.book_snapshot_timeout_secs = snapshot_timeout_secs;
+        self.book_stale_threshold_secs = stale_threshold_secs;
         self
     }
 
@@ -368,6 +390,21 @@ impl DeribitWebSocketClient {
         &self.cancellation_token
     }
 
+    /// Waits up to [`TRANSPORT_ACTIVE_TIMEOUT_SECS`] for the existing transport to become active.
+    ///
+    /// Does not open a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport does not become active within that timeout.
+    pub(crate) async fn await_transport_active(&self) -> DeribitWsResult<()> {
+        if self.is_active() {
+            return Ok(());
+        }
+
+        self.wait_until_active(TRANSPORT_ACTIVE_TIMEOUT_SECS).await
+    }
+
     /// Waits until the client is active or timeout expires.
     ///
     /// # Errors
@@ -436,33 +473,17 @@ impl DeribitWebSocketClient {
 
     /// Caches instruments for use during message parsing.
     pub fn cache_instruments(&self, instruments: &[InstrumentAny]) {
-        let tx = self.command_sender();
-
-        self.instruments_cache.rcu(|m| {
-            for inst in instruments {
-                m.insert(inst.raw_symbol().inner(), inst.clone());
+        self.instruments_cache.rcu(|cache| {
+            for instrument in instruments {
+                cache.insert(instrument.raw_symbol().inner(), instrument.clone());
             }
         });
-        log::debug!("Cached {} instruments", self.instruments_cache.len());
-
-        // Send per-instrument updates to the live handler rather than a full snapshot, avoiding
-        // out-of-order snapshot races, in every mode since the handler outlives a reconnect and
-        // connect() replays the cache via InitializeInstruments when no handler is running.
-        for inst in instruments {
-            let _ = tx.send(HandlerCommand::UpdateInstrument(Box::new(inst.clone())));
-        }
     }
 
     /// Caches a single instrument.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
-        let tx = self.command_sender();
-        let symbol = instrument.raw_symbol().inner();
-        self.instruments_cache.insert(symbol, instrument);
-
-        // Send in every mode, see `cache_instruments`
-        if let Some(inst) = self.instruments_cache.get_cloned(&symbol) {
-            let _ = tx.send(HandlerCommand::UpdateInstrument(Box::new(inst)));
-        }
+        self.instruments_cache
+            .insert(instrument.raw_symbol().inner(), instrument);
     }
 
     /// Sets the shared option greeks subscription set for handler-side gating.
@@ -526,8 +547,8 @@ impl DeribitWebSocketClient {
         );
 
         if !self.handler_tasks.is_open() || !self.handler_tasks.is_empty() {
-            self.handler_tasks.begin_shutdown();
             self.signal.store(true, Ordering::Relaxed);
+            self.handler_tasks.begin_shutdown();
             self.finish_handler()
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to stop prior WebSocket handler: {e}"))?;
@@ -542,6 +563,11 @@ impl DeribitWebSocketClient {
         // Reset stop signal and subscription state so callers can
         // resubscribe cleanly after a manual disconnect/connect cycle.
         self.signal.store(false, Ordering::Relaxed);
+
+        if self.cancellation_token.is_cancelled() {
+            self.cancellation_token = CancellationToken::new();
+        }
+
         self.subscriptions_state.clear();
         self.book_depth_subs.lock().await.clear();
 
@@ -622,31 +648,24 @@ impl DeribitWebSocketClient {
             self.account_id,
             self.bars_timestamp_on_close,
             self.subscribe_errors.clone(),
-        );
+        )
+        .with_cancellation_token(self.handler_tasks.cancellation_token())
+        .with_instruments_cache(Arc::clone(&self.instruments_cache));
 
         handler.set_book_depth_subs(self.book_depth_subs.clone());
+        handler.set_book_sync(
+            cmd_tx.clone(),
+            Duration::from_secs(self.book_snapshot_timeout_secs),
+            Duration::from_secs(self.book_stale_threshold_secs),
+        );
 
         if let Some(control) = &self.socket_control {
             control.register(move || reconnect_handle.request_reconnect());
         }
 
-        // Cache updates hold a read guard while mutating the central cache. Publishing the new
-        // sender under the write guard ensures later subscriptions follow this cache snapshot.
         {
             let mut command_sender = self.cmd_tx.write();
             let _ = cmd_tx.send(HandlerCommand::SetClient(ws_client));
-
-            let instruments: Vec<InstrumentAny> =
-                self.instruments_cache.load().values().cloned().collect();
-
-            if !instruments.is_empty() {
-                log::debug!(
-                    "Sending {} cached instruments to handler",
-                    instruments.len()
-                );
-                let _ = cmd_tx.send(HandlerCommand::InitializeInstruments(instruments));
-            }
-
             if let Some(interval) = self.heartbeat_interval {
                 let _ = cmd_tx.send(HandlerCommand::SetHeartbeat { interval });
             }
@@ -770,7 +789,7 @@ impl DeribitWebSocketClient {
                         }
                         NautilusWsMessage::AuthenticationFailed(reason) => {
                             if pending_reauth && reauth_attempts < MAX_REAUTH_ATTEMPTS {
-                                let delay_secs = 1u64 << reauth_attempts; // 2s, 4s
+                                let delay_secs = 1_u64 << reauth_attempts; // 2s, 4s
                                 log::warn!(
                                     "Re-authentication attempt {reauth_attempts}/{MAX_REAUTH_ATTEMPTS} \
                                     failed: {reason} - retrying in {delay_secs}s",
@@ -1446,9 +1465,9 @@ impl DeribitWebSocketClient {
         self.send_unsubscribe(vec![channel]).await
     }
 
-    /// Subscribes to bar updates for an instrument using a BarType specification.
+    /// Subscribes to bar updates for an instrument using a `BarType` specification.
     ///
-    /// Converts the BarType to the nearest supported Deribit resolution and subscribes
+    /// Converts the `BarType` to the nearest supported Deribit resolution and subscribes
     /// to the chart channel.
     ///
     /// # Errors
@@ -1460,7 +1479,7 @@ impl DeribitWebSocketClient {
             .await
     }
 
-    /// Unsubscribes from bar updates for an instrument using a BarType specification.
+    /// Unsubscribes from bar updates for an instrument using a `BarType` specification.
     ///
     /// # Errors
     ///
@@ -1903,6 +1922,17 @@ mod tests {
         http::models::DeribitInstrument,
     };
 
+    #[rstest]
+    fn shutdown_from_a_clone_cancels_the_active_retry_token() {
+        let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
+        let stale = client.clone();
+        let active = client.handler_tasks.cancellation_token();
+
+        stale.begin_shutdown();
+
+        assert!(active.is_cancelled());
+    }
+
     #[tokio::test]
     async fn routed_spot_rejects_trades_and_charts_but_subscribes_books() {
         let ws_client =
@@ -1912,10 +1942,6 @@ mod tests {
         let instrument = routed_spot_instrument();
         let instrument_id = instrument.id();
         ws_client.cache_instruments(std::slice::from_ref(&instrument));
-
-        let HandlerCommand::UpdateInstrument(updated) = rx.try_recv().unwrap() else {
-            panic!("expected instrument update");
-        };
 
         let trades_error = ws_client
             .subscribe_trades(instrument_id, None)
@@ -1931,9 +1957,6 @@ mod tests {
             .unwrap_err();
         ws_client.subscribe_book(instrument_id, None).await.unwrap();
         let command = rx.try_recv().unwrap();
-
-        assert_eq!(updated.id(), instrument_id);
-        assert_eq!(updated.info(), instrument.info());
 
         for error in [trades_error, chart_error, bars_error] {
             assert_eq!(
@@ -2280,7 +2303,7 @@ mod tests {
     #[rstest]
     #[case::active(ConnectionMode::Active)]
     #[case::reconnect(ConnectionMode::Reconnect)]
-    fn test_cache_instruments_updates_handler(#[case] mode: ConnectionMode) {
+    fn test_cache_instruments_updates_shared_snapshot(#[case] mode: ConnectionMode) {
         let client = DeribitWebSocketClient::new_public(DeribitEnvironment::Testnet, None).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         *client.cmd_tx.write() = tx;
@@ -2298,12 +2321,11 @@ mod tests {
         client.cache_instruments(std::slice::from_ref(&instrument));
         client.cache_instrument(instrument.clone());
 
-        for _ in 0..2 {
-            let HandlerCommand::UpdateInstrument(update) = rx.try_recv().unwrap() else {
-                panic!("expected instrument update");
-            };
-            assert_eq!(update.id(), instrument.id());
-        }
+        let cached = client
+            .instruments_cache
+            .get_cloned(&instrument.raw_symbol().inner())
+            .unwrap();
+        assert!(cached.same_definition(&instrument));
         assert!(rx.try_recv().is_err());
     }
 

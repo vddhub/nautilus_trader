@@ -33,7 +33,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use nautilus_model::data::{
-    ArrowDecoder, ArrowEncoder, CustomData, CustomDataTrait, Data, DataType, NautilusRecordType,
+    ArrowDecoder, ArrowEncoder, CustomData, CustomDataTrait, Data, DataType,
     decode_custom_from_arrow, ensure_arrow_registered, ensure_custom_data_json_registered,
     get_arrow_schema, validate_custom_arrow_schema,
 };
@@ -95,12 +95,6 @@ where
     let schema = Arc::new(T::get_schema(None));
     assert_custom_schema(type_name, &schema);
 
-    // Record instrument metadata must not override custom stream identity
-    let record_metadata = type_name
-        .parse::<NautilusRecordType>()
-        .ok()
-        .map(|_| schema.metadata().clone());
-
     let encoder: ArrowEncoder = Box::new(move |items: &[Arc<dyn CustomDataTrait>]| {
         let typed: Result<Vec<T>, _> = items
             .iter()
@@ -113,9 +107,7 @@ where
             .collect();
         let typed = typed?;
 
-        let metadata = if let Some(metadata) = &record_metadata {
-            metadata.clone()
-        } else if typed.is_empty() {
+        let metadata = if typed.is_empty() {
             HashMap::new()
         } else {
             T::chunk_metadata(&typed)
@@ -226,7 +218,7 @@ mod tests {
                 false,
             ),
         ];
-        let decoded = StubRemoteData::decode_data_batch(schema.metadata(), batch).unwrap();
+        let decoded = StubRemoteData::decode_data_batch(&schema.metadata().into(), batch).unwrap();
 
         let [Data::Custom(custom)] = decoded.as_slice() else {
             panic!("expected one native custom data value");
@@ -315,7 +307,7 @@ mod tests {
         let data = unsafe {
             ArrayData::builder(DataType::List(Arc::clone(&child)))
                 .len(3)
-                .add_buffer(Buffer::from_slice_ref([0i32, 1, 2, 3]))
+                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2, 3]))
                 .add_child_data(values.into_data())
                 .build_unchecked()
         };
@@ -337,7 +329,7 @@ mod tests {
         let data = unsafe {
             ArrayData::builder(DataType::List(Arc::clone(&child)))
                 .len(2)
-                .add_buffer(Buffer::from_slice_ref([0i32, 1, 2]))
+                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2]))
                 .add_child_data(values.into_data())
                 .build_unchecked()
         };
@@ -359,8 +351,8 @@ mod tests {
         let values = Int64Array::from(vec![Some(1), None, Some(3)]);
         let data = ArrayData::builder(DataType::ListView(Arc::clone(&child)))
             .len(2)
-            .add_buffer(Buffer::from_slice_ref([0i32, 1]))
-            .add_buffer(Buffer::from_slice_ref([1i32, 2]))
+            .add_buffer(Buffer::from_slice_ref([0_i32, 1]))
+            .add_buffer(Buffer::from_slice_ref([1_i32, 2]))
             .add_child_data(values.into_data())
             .build()
             .unwrap();
