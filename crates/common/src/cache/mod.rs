@@ -920,9 +920,10 @@ impl Cache {
                 .insert(*client_order_id);
 
             for venue_order_id in order.venue_order_ids() {
-                self.index
-                    .venue_order_ids
-                    .insert(*venue_order_id, *client_order_id);
+                self.index.venue_order_ids.insert(
+                    (order.account_id(), instrument_id, *venue_order_id),
+                    *client_order_id,
+                );
             }
 
             if let Some(venue_order_id) = order.venue_order_id() {
@@ -3482,18 +3483,26 @@ impl Cache {
     /// false, or if the venue order ID is owned by a different client order.
     pub fn add_venue_order_id(
         &mut self,
+        account_id: Option<AccountId>,
+        instrument_id: InstrumentId,
         client_order_id: &ClientOrderId,
         venue_order_id: &VenueOrderId,
         overwrite: bool,
     ) -> anyhow::Result<()> {
-        self.validate_venue_order_id_claim(client_order_id, venue_order_id, overwrite)?;
+        self.validate_venue_order_id_claim(
+            account_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            overwrite,
+        )?;
 
         self.index
             .client_order_ids
             .insert(*client_order_id, *venue_order_id);
         self.index
             .venue_order_ids
-            .insert(*venue_order_id, *client_order_id);
+            .insert((account_id, instrument_id, *venue_order_id), *client_order_id);
 
         Ok(())
     }
@@ -3505,19 +3514,31 @@ impl Cache {
     /// reports register idempotently. The forward mapping's authority stays with order
     /// event application via [`Cache::update_order`].
     ///
+    /// The reverse index is keyed by `(account_id, instrument_id, venue_order_id)` because a
+    /// venue order ID is only unique per account and instrument; two accounts can reuse the same
+    /// ID on the same instrument without colliding.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the venue order ID is owned by a different client order.
+    /// Returns an error if the venue order ID is owned by a different client order for the same
+    /// account and instrument.
     pub fn index_venue_order_id(
         &mut self,
+        account_id: Option<AccountId>,
+        instrument_id: InstrumentId,
         client_order_id: &ClientOrderId,
         venue_order_id: &VenueOrderId,
     ) -> anyhow::Result<()> {
-        self.validate_venue_order_id_ownership(client_order_id, venue_order_id)?;
+        self.validate_venue_order_id_ownership(
+            account_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+        )?;
 
         self.index
             .venue_order_ids
-            .insert(*venue_order_id, *client_order_id);
+            .insert((account_id, instrument_id, *venue_order_id), *client_order_id);
         self.index
             .client_order_ids
             .entry(*client_order_id)
@@ -3528,11 +3549,18 @@ impl Cache {
 
     fn validate_venue_order_id_claim(
         &self,
+        account_id: Option<AccountId>,
+        instrument_id: InstrumentId,
         client_order_id: &ClientOrderId,
         venue_order_id: &VenueOrderId,
         overwrite: bool,
     ) -> anyhow::Result<()> {
-        self.validate_venue_order_id_ownership(client_order_id, venue_order_id)?;
+        self.validate_venue_order_id_ownership(
+            account_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+        )?;
 
         if let Some(existing_venue_order_id) = self.index.client_order_ids.get(client_order_id)
             && !overwrite
@@ -3551,10 +3579,13 @@ impl Cache {
 
     fn validate_venue_order_id_ownership(
         &self,
+        account_id: Option<AccountId>,
+        instrument_id: InstrumentId,
         client_order_id: &ClientOrderId,
         venue_order_id: &VenueOrderId,
     ) -> anyhow::Result<()> {
-        if let Some(existing_client_order_id) = self.index.venue_order_ids.get(venue_order_id)
+        let key = (account_id, instrument_id, *venue_order_id);
+        if let Some(existing_client_order_id) = self.index.venue_order_ids.get(&key)
             && existing_client_order_id != client_order_id
         {
             return Err(VenueOrderIdOwnershipError {
@@ -3716,12 +3747,25 @@ impl Cache {
         let client_order_id = order.client_order_id();
         let current_venue_order_id = order.venue_order_id();
         let venue_order_ids = order.venue_order_ids();
+        let account_id = order.account_id();
+        let instrument_id = order.instrument_id();
         for venue_order_id in &venue_order_ids {
-            self.validate_venue_order_id_ownership(&client_order_id, venue_order_id)?;
+            self.validate_venue_order_id_ownership(
+                account_id,
+                instrument_id,
+                &client_order_id,
+                venue_order_id,
+            )?;
         }
 
         if let Some(venue_order_id) = current_venue_order_id {
-            self.add_venue_order_id(&client_order_id, &venue_order_id, true)?;
+            self.add_venue_order_id(
+                account_id,
+                instrument_id,
+                &client_order_id,
+                &venue_order_id,
+                true,
+            )?;
         } else if replacing {
             self.index.client_order_ids.remove(&client_order_id);
         }
@@ -3729,7 +3773,7 @@ impl Cache {
         for venue_order_id in venue_order_ids {
             self.index
                 .venue_order_ids
-                .insert(*venue_order_id, client_order_id);
+                .insert((account_id, instrument_id, *venue_order_id), client_order_id);
         }
 
         Ok(())
@@ -4551,7 +4595,12 @@ impl Cache {
     pub fn replace_order(&mut self, order: &OrderAny) -> anyhow::Result<()> {
         let client_order_id = order.client_order_id();
         if let Some(venue_order_id) = order.venue_order_id() {
-            self.validate_venue_order_id_ownership(&client_order_id, &venue_order_id)?;
+            self.validate_venue_order_id_ownership(
+                order.account_id(),
+                order.instrument_id(),
+                &client_order_id,
+                &venue_order_id,
+            )?;
         }
 
         let (prior_position_id, prior_venue) = match self.orders.get(&client_order_id) {
@@ -4628,10 +4677,14 @@ impl Cache {
         let client_order_id = if self.order_exists(&event_client_order_id) {
             event_client_order_id
         } else if let Some(venue_order_id) = event.venue_order_id() {
-            self.index
-                .venue_order_ids
-                .get(&venue_order_id)
-                .copied()
+            let instrument_id = event.instrument_id();
+            event
+                .account_id()
+                .and_then(|account_id| {
+                    self.client_order_id_for(&account_id, &instrument_id, &venue_order_id)
+                        .copied()
+                })
+                .or_else(|| self.client_order_id(&venue_order_id).copied())
                 .ok_or(OrderError::NotFound(event_client_order_id))?
         } else {
             return Err(OrderError::NotFound(event_client_order_id).into());
@@ -4653,7 +4706,12 @@ impl Cache {
         // refresh inconsistency, while other refresh failures, such as a backing database error,
         // remain logged after the canonical state is committed.
         if let Some(venue_order_id) = snapshot.venue_order_id() {
-            self.validate_venue_order_id_ownership(&client_order_id, &venue_order_id)?;
+            self.validate_venue_order_id_ownership(
+                snapshot.account_id(),
+                snapshot.instrument_id(),
+                &client_order_id,
+                &venue_order_id,
+            )?;
         }
 
         *order_cell.borrow_mut() = snapshot.clone();
@@ -4749,7 +4807,13 @@ impl Cache {
         // change the current ID for the same client order, while historical reverse aliases remain.
         if let Some(venue_order_id) = order.venue_order_id() {
             let overwrite = matches!(order.last_event(), OrderEventAny::Updated(_));
-            if let Err(e) = self.add_venue_order_id(&client_order_id, &venue_order_id, overwrite) {
+            if let Err(e) = self.add_venue_order_id(
+                order.account_id(),
+                order.instrument_id(),
+                &client_order_id,
+                &venue_order_id,
+                overwrite,
+            ) {
                 if e.is::<VenueOrderIdOwnershipError>() {
                     return Err(e);
                 }
@@ -6155,10 +6219,48 @@ impl Cache {
         orders
     }
 
+    /// Gets a reference to the client order ID owning the `venue_order_id` for the given
+    /// `account_id` and `instrument_id` (if found).
+    ///
+    /// This is the unambiguous lookup: venue order IDs are only unique per account and
+    /// instrument, so callers that know both should prefer this over [`Self::client_order_id`].
+    #[must_use]
+    pub fn client_order_id_for(
+        &self,
+        account_id: &AccountId,
+        instrument_id: &InstrumentId,
+        venue_order_id: &VenueOrderId,
+    ) -> Option<&ClientOrderId> {
+        self.index
+            .venue_order_ids
+            .get(&(Some(*account_id), *instrument_id, *venue_order_id))
+    }
+
     /// Gets a reference to the client order ID for the `venue_order_id` (if found).
+    ///
+    /// Venue order IDs are only guaranteed unique per account and instrument, so this
+    /// resolves a bare `venue_order_id` only when exactly one order owns it. When the ID is
+    /// shared across accounts or instruments the result is ambiguous and `None` is returned;
+    /// use [`Self::client_order_id_for`] with the owning account and instrument instead.
     #[must_use]
     pub fn client_order_id(&self, venue_order_id: &VenueOrderId) -> Option<&ClientOrderId> {
-        self.index.venue_order_ids.get(venue_order_id)
+        let mut found: Option<&ClientOrderId> = None;
+        for ((_, _, indexed), client_order_id) in &self.index.venue_order_ids {
+            if indexed != venue_order_id {
+                continue;
+            }
+            match found {
+                Some(existing) if existing != client_order_id => {
+                    log::warn!(
+                        "Ambiguous {venue_order_id} shared across accounts or instruments; \
+                         resolve with `client_order_id_for`"
+                    );
+                    return None;
+                }
+                _ => found = Some(client_order_id),
+            }
+        }
+        found
     }
 
     /// Gets a reference to the venue order ID for the `client_order_id` (if found).

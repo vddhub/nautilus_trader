@@ -3308,7 +3308,13 @@ impl OrderMatchingEngine {
                     self.publish_order_initialized(&order);
                     self.cache
                         .borrow_mut()
-                        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+                        .add_venue_order_id(
+                            order.account_id(),
+                            order.instrument_id(),
+                            &client_order_id,
+                            &venue_order_id,
+                            false,
+                        )
                         .ok();
                 }
             }

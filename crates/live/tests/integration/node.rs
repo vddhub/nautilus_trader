@@ -7020,6 +7020,118 @@ mod test_add_exec_client {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn test_add_exec_client_same_venue_colliding_venue_order_id_isolates_tenants() {
+        let _bus = MessageBus::new(TraderId::from("TESTER-001"), UUID4::new(), None, None)
+            .register_message_bus();
+
+        let mut node = LiveNodeBuilder::from_config(LiveNodeConfig::default())
+            .unwrap()
+            .with_name("TestNode")
+            .build()
+            .unwrap();
+
+        node.kernel()
+            .cache()
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt()))
+            .unwrap();
+
+        let venue = Venue::from("BINANCE");
+        let shared_venue_order_id = VenueOrderId::from("V-SHARED");
+
+        let order_report = |account_id: AccountId, client_order_id: ClientOrderId| {
+            OrderStatusReport::new(
+                account_id,
+                crypto_perpetual_ethusdt().id(),
+                Some(client_order_id),
+                shared_venue_order_id,
+                OrderSide::Buy.into(),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Accepted,
+                Quantity::from("10.0"),
+                Quantity::from("0.0"),
+                UnixNanos::from(1_000_000),
+                UnixNanos::from(1_000_000),
+                UnixNanos::from(1_000_000),
+                None,
+            )
+            .with_price(Price::from("100.0"))
+        };
+
+        let client_order_a = ClientOrderId::from("O-TENANT-A");
+        let account_a = AccountId::from("ACCOUNT-A");
+        let mut mass_status_a = ExecutionMassStatus::new(
+            ClientId::from("CLIENT-A"),
+            account_a,
+            venue,
+            UnixNanos::default(),
+            None,
+        );
+        mass_status_a.add_order_reports(vec![order_report(account_a, client_order_a)]);
+        let client_a = SimpleTestClient::new(ClientId::from("CLIENT-A"), account_a, venue)
+            .with_mass_status(mass_status_a);
+
+        // Second tenant on the same venue, different account and client order, but the
+        // venue reports the SAME venue order ID.
+        let client_order_b = ClientOrderId::from("O-TENANT-B");
+        let account_b = AccountId::from("ACCOUNT-B");
+        let mut mass_status_b = ExecutionMassStatus::new(
+            ClientId::from("CLIENT-B"),
+            account_b,
+            venue,
+            UnixNanos::default(),
+            None,
+        );
+        mass_status_b.add_order_reports(vec![order_report(account_b, client_order_b)]);
+        let client_b = SimpleTestClient::new(ClientId::from("CLIENT-B"), account_b, venue)
+            .with_mass_status(mass_status_b);
+
+        node.add_exec_client_live(LiveExecutionClient::new(Box::new(client_a)))
+            .await
+            .expect("first tenant add should succeed");
+
+        // Two same-venue tenants whose venues report the SAME venue order ID must each keep their
+        // own order. The reverse index is keyed per (account, instrument, venue_order_id), so the
+        // second add neither merges into nor hijacks the first tenant's order.
+        node.add_exec_client_live(LiveExecutionClient::new(Box::new(client_b)))
+            .await
+            .expect("second tenant add should succeed");
+
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        let cache = node.kernel().cache();
+        let cache = cache.borrow();
+
+        assert!(
+            cache.order(&client_order_a).is_some(),
+            "first tenant order must exist"
+        );
+        assert!(
+            cache.order(&client_order_b).is_some(),
+            "second tenant order must exist (not merged into the first)"
+        );
+        assert_eq!(
+            cache
+                .client_order_id_for(&account_a, &instrument_id, &shared_venue_order_id)
+                .copied(),
+            Some(client_order_a),
+            "shared venue order ID must resolve to tenant A under account A"
+        );
+        assert_eq!(
+            cache
+                .client_order_id_for(&account_b, &instrument_id, &shared_venue_order_id)
+                .copied(),
+            Some(client_order_b),
+            "shared venue order ID must resolve to tenant B under account B"
+        );
+        assert_eq!(
+            cache.client_order_id(&shared_venue_order_id),
+            None,
+            "bare venue order ID lookup must be ambiguous across the two tenants"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_add_exec_client_leaves_sibling_untouched() {
         let _bus = MessageBus::new(TraderId::from("TESTER-002"), UUID4::new(), None, None)
             .register_message_bus();

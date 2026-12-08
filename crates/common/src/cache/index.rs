@@ -31,7 +31,8 @@ pub(super) struct CacheIndex {
     pub(crate) venue_accounts: AHashMap<Venue, AHashSet<AccountId>>,
     pub(crate) venue_orders: AHashMap<Venue, AHashSet<ClientOrderId>>,
     pub(crate) venue_positions: AHashMap<Venue, AHashSet<PositionId>>,
-    pub(crate) venue_order_ids: AHashMap<VenueOrderId, ClientOrderId>,
+    pub(crate) venue_order_ids:
+        AHashMap<(Option<AccountId>, InstrumentId, VenueOrderId), ClientOrderId>,
     pub(crate) client_order_ids: AHashMap<ClientOrderId, VenueOrderId>,
     pub(crate) order_position: AHashMap<ClientOrderId, PositionId>,
     pub(crate) order_strategy: AHashMap<ClientOrderId, StrategyId>,

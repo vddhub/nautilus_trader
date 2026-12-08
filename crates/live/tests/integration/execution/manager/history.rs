@@ -2275,7 +2275,7 @@ async fn test_partially_filled_cached_order_recovers_remaining_fills_at_real_pri
             .add_order(order, None, Some(test_client_id()), false)
             .unwrap();
         cache
-            .add_venue_order_id(&client_order_id, &venue_order_id, false)
+            .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
             .unwrap();
     }
 

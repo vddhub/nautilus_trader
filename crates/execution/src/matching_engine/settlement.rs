@@ -275,7 +275,13 @@ impl OrderMatchingEngine {
                 })?;
 
             cache
-                .add_venue_order_id(&client_order_id, &leg.fill.venue_order_id, false)
+                .add_venue_order_id(
+                    leg.order.account_id(),
+                    leg.order.instrument_id(),
+                    &client_order_id,
+                    &leg.fill.venue_order_id,
+                    false,
+                )
                 .map_err(|e| {
                     anyhow::anyhow!(
                         "cannot claim venue order ID {} for settlement order {client_order_id}: {e}",

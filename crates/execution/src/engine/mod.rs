@@ -1107,7 +1107,7 @@ impl ExecutionEngine {
             .and_then(|id| cache.order(&id).map(|o| o.clone()))
             .or_else(|| {
                 cache
-                    .client_order_id(&report.venue_order_id)
+                    .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                     .and_then(|cid| cache.order(cid).map(|o| o.clone()))
             });
 
@@ -1505,7 +1505,13 @@ impl ExecutionEngine {
 
         {
             let mut cache = self.cache.borrow_mut();
-            if let Err(e) = cache.add_venue_order_id(&client_order_id, &venue_order_id, false) {
+            if let Err(e) = cache.add_venue_order_id(
+                order.account_id(),
+                instrument_id,
+                &client_order_id,
+                &venue_order_id,
+                false,
+            ) {
                 log::warn!("Failed to claim venue order ID for external order: {e}");
                 return None;
             }
@@ -1592,7 +1598,7 @@ impl ExecutionEngine {
             .and_then(|id| cache.order(&id).map(|o| o.clone()))
             .or_else(|| {
                 cache
-                    .client_order_id(&report.venue_order_id)
+                    .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                     .and_then(|cid| cache.order(cid).map(|o| o.clone()))
             });
 
@@ -1758,7 +1764,7 @@ impl ExecutionEngine {
             .and_then(|id| cache.order(&id).map(|o| o.clone()))
             .or_else(|| {
                 cache
-                    .client_order_id(&report.venue_order_id)
+                    .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                     .and_then(|cid| cache.order(cid).map(|o| o.clone()))
             });
         let instrument = cache.instrument(&report.instrument_id).cloned();
@@ -2068,7 +2074,7 @@ impl ExecutionEngine {
             .and_then(|id| cache.order(&id))
             .or_else(|| {
                 cache
-                    .client_order_id(&report.venue_order_id)
+                    .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                     .and_then(|id| cache.order(id))
             });
 
@@ -3319,8 +3325,16 @@ impl ExecutionEngine {
             };
 
             // Look up client order ID from venue order ID
-            let client_order_id = if let Some(id) = cache.client_order_id(&venue_order_id) {
-                *id
+            let resolved_client_order_id = event
+                .account_id()
+                .and_then(|account_id| {
+                    cache
+                        .client_order_id_for(&account_id, &event.instrument_id(), &venue_order_id)
+                        .copied()
+                })
+                .or_else(|| cache.client_order_id(&venue_order_id).copied());
+            let client_order_id = if let Some(id) = resolved_client_order_id {
+                id
             } else {
                 if let OrderEventAny::Filled(fill) = event
                     && is_leg_fill
@@ -6014,7 +6028,13 @@ mod tests {
         let owner_id = ClientOrderId::from("O-OWNER");
         cache
             .borrow_mut()
-            .add_venue_order_id(&owner_id, &venue_order_id, false)
+            .add_venue_order_id(
+                None,
+                InstrumentId::from("AUD/USD.SIM"),
+                &owner_id,
+                &venue_order_id,
+                false,
+            )
             .unwrap();
         let engine = ExecutionEngine::new(
             Rc::new(RefCell::new(VirtualClock::new())),

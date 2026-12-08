@@ -105,6 +105,8 @@ impl IdsGenerator {
         loop {
             let venue_order_id = self.try_generate_venue_order_id()?;
             let claim_result = self.cache.borrow_mut().add_venue_order_id(
+                order.account_id(),
+                order.instrument_id(),
                 &client_order_id,
                 &venue_order_id,
                 false,
@@ -591,6 +593,8 @@ mod tests {
             cache
                 .borrow_mut()
                 .add_venue_order_id(
+                    market_order_buy.account_id(),
+                    market_order_buy.instrument_id(),
                     &owner_id,
                     &VenueOrderId::from(format!("BINANCE-1-{suffix}")),
                     true,
@@ -646,7 +650,13 @@ mod tests {
         let owner_id = ClientOrderId::from("O-OWNER");
         cache
             .borrow_mut()
-            .add_venue_order_id(&owner_id, &venue_order_id, false)
+            .add_venue_order_id(
+                Some(AccountId::from("ACCOUNT-001")),
+                market_order_buy.instrument_id(),
+                &owner_id,
+                &venue_order_id,
+                false,
+            )
             .unwrap();
         let accepted = TestOrderEventStubs::accepted(
             &market_order_buy,
@@ -659,7 +669,13 @@ mod tests {
         let returned_id = ids_generator.get_venue_order_id(&market_order_buy).unwrap();
         let error = cache
             .borrow_mut()
-            .add_venue_order_id(&market_order_buy.client_order_id(), &returned_id, false)
+            .add_venue_order_id(
+                market_order_buy.account_id(),
+                market_order_buy.instrument_id(),
+                &market_order_buy.client_order_id(),
+                &returned_id,
+                false,
+            )
             .unwrap_err();
 
         assert_eq!(returned_id, venue_order_id);

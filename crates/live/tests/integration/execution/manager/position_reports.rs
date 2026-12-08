@@ -1690,7 +1690,7 @@ async fn test_reconcile_mass_status_skips_position_report_when_fills_exist() {
     ctx.add_order(order);
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     let mut mass_status = ExecutionMassStatus::new(
