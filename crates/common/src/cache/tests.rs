@@ -2065,7 +2065,7 @@ fn test_build_index_replaces_combined_reload_and_preserves_persisted_mappings(
         )
         .unwrap();
     cache
-        .index_venue_order_id(&stale_order_id, &stale_venue_order_id)
+        .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &stale_order_id, &stale_venue_order_id)
         .unwrap();
     cache.update_order_pending_cancel_local(&stale_order);
     cache
@@ -2273,7 +2273,7 @@ fn test_build_index_restores_bidirectional_venue_order_id_lookup(
     );
     update_order_with_event(&mut cache, &mut order, OrderEventAny::Updated(updated));
     cache
-        .index_venue_order_id(&client_order_id, &reported_venue_order_id)
+        .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id, &reported_venue_order_id)
         .unwrap();
 
     if clear_index {
@@ -2822,7 +2822,10 @@ fn test_check_integrity_detects_missing_or_stale_index_entries(
 })]
 #[case::venue_order_ids(|cache: &mut Cache| {
     let client_order_id = ClientOrderId::from("O-STALE");
-    cache.index.venue_order_ids.insert(VenueOrderId::from("V-STALE"), client_order_id);
+    cache.index.venue_order_ids.insert(
+        (None, InstrumentId::from("AUD/USD.SIM"), VenueOrderId::from("V-STALE")),
+        client_order_id,
+    );
 })]
 #[case::client_order_ids(|cache: &mut Cache| {
     let venue_order_id = VenueOrderId::from("V-STALE");
@@ -4589,16 +4592,16 @@ fn test_add_venue_order_id_rejects_cross_order_claim_and_retains_historical_alia
     let venue_order_id2 = VenueOrderId::new("V-2");
 
     cache
-        .add_venue_order_id(&client_order_id1, &venue_order_id1, false)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id1, &venue_order_id1, false)
         .unwrap();
     cache
-        .add_venue_order_id(&client_order_id1, &venue_order_id2, true)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id1, &venue_order_id2, true)
         .unwrap();
 
     let client_order_ids = cache.index.client_order_ids.clone();
     let venue_order_ids = cache.index.venue_order_ids.clone();
     let error = cache
-        .add_venue_order_id(&client_order_id2, &venue_order_id2, false)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id2, &venue_order_id2, false)
         .unwrap_err();
 
     assert_eq!(
@@ -4636,7 +4639,7 @@ fn test_index_venue_order_id_establishes_forward_mapping_when_unmapped(mut cache
     let venue_order_id = VenueOrderId::new("V-1");
 
     cache
-        .index_venue_order_id(&client_order_id, &venue_order_id)
+        .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id, &venue_order_id)
         .unwrap();
 
     assert_eq!(
@@ -4658,15 +4661,15 @@ fn test_index_venue_order_id_registers_superseded_generation_without_moving_curr
     let current_venue_order_id = VenueOrderId::new("V-CURRENT");
 
     cache
-        .add_venue_order_id(&client_order_id, &superseded_venue_order_id, false)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id, &superseded_venue_order_id, false)
         .unwrap();
     cache
-        .add_venue_order_id(&client_order_id, &current_venue_order_id, true)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id, &current_venue_order_id, true)
         .unwrap();
 
     // Mass status re-registers the superseded generation of a replaced order.
     cache
-        .index_venue_order_id(&client_order_id, &superseded_venue_order_id)
+        .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id, &superseded_venue_order_id)
         .unwrap();
 
     assert_eq!(
@@ -4691,14 +4694,14 @@ fn test_index_venue_order_id_rejects_cross_order_claim(mut cache: Cache) {
     let venue_order_id2 = VenueOrderId::new("V-2");
 
     cache
-        .add_venue_order_id(&client_order_id1, &venue_order_id1, false)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id1, &venue_order_id1, false)
         .unwrap();
     cache
-        .add_venue_order_id(&client_order_id1, &venue_order_id2, true)
+        .add_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id1, &venue_order_id2, true)
         .unwrap();
 
     let error = cache
-        .index_venue_order_id(&client_order_id2, &venue_order_id2)
+        .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id2, &venue_order_id2)
         .unwrap_err();
 
     assert_eq!(
@@ -4728,7 +4731,7 @@ fn test_update_order_rejects_cross_order_venue_id_claim_atomically(
     let venue_order_id = VenueOrderId::new("V-SHARED");
     let owner_id = ClientOrderId::new("O-OWNER");
     cache
-        .add_venue_order_id(&owner_id, &venue_order_id, false)
+        .add_venue_order_id(Some(AccountId::new("SIM-001")), InstrumentId::from("AUD/USD.SIM"), &owner_id, &venue_order_id, false)
         .unwrap();
 
     let order = OrderTestBuilder::new(OrderType::Limit)
@@ -4937,7 +4940,7 @@ fn test_add_order_rejects_conflicting_snapshot_venue_id_history(
     let current_id = VenueOrderId::new("V-CURRENT");
     let account_id = AccountId::new("SIM-001");
     cache
-        .add_venue_order_id(&owner_id, &historical_id, false)
+        .add_venue_order_id(Some(AccountId::new("SIM-001")), InstrumentId::from("AUD/USD.SIM"), &owner_id, &historical_id, false)
         .unwrap();
     let mut order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(audusd_sim.id)
@@ -5225,7 +5228,13 @@ fn test_add_order_replacement_rejects_venue_id_conflict_before_commit(
         .add_order(old_order.clone(), None, None, false)
         .unwrap();
     cache
-        .add_venue_order_id(&owner_id, &venue_order_id, false)
+        .add_venue_order_id(
+            Some(AccountId::new("SIM-NEW")),
+            new_instrument_id,
+            &owner_id,
+            &venue_order_id,
+            false,
+        )
         .unwrap();
 
     let mut replacement = OrderTestBuilder::new(OrderType::Limit)
@@ -5667,7 +5676,7 @@ fn test_replace_order_rejects_reverse_venue_id_conflict_before_commit(
     let owner_id = ClientOrderId::new("O-OWNER");
     let venue_order_id = VenueOrderId::new("V-OWNED");
     cache
-        .add_venue_order_id(&owner_id, &venue_order_id, false)
+        .add_venue_order_id(Some(AccountId::new("SIM-001")), InstrumentId::from("AUD/USD.SIM"), &owner_id, &venue_order_id, false)
         .unwrap();
     let mut replacement = order.clone();
     let submitted = TestOrderEventStubs::submitted(&replacement, AccountId::new("SIM-001"));
@@ -11449,7 +11458,7 @@ fn test_purge_order_removes_reconciliation_registered_alias() {
 
     // Mass status reports a superseded generation the order never applied an event for.
     cache
-        .index_venue_order_id(&client_order_id, &reported_venue_order_id)
+        .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &client_order_id, &reported_venue_order_id)
         .unwrap();
 
     let canceled = build_order_canceled(
@@ -11530,10 +11539,10 @@ fn test_purge_order_preserves_rebound_historical_venue_order_id() {
         .build();
     let rebound_owner_id = rebound_owner.client_order_id();
     cache.add_order(rebound_owner, None, None, false).unwrap();
-    cache
-        .index
-        .venue_order_ids
-        .insert(historical_venue_order_id, rebound_owner_id);
+    cache.index.venue_order_ids.insert(
+        (Some(account_id), instrument.id(), historical_venue_order_id),
+        rebound_owner_id,
+    );
     cache
         .index
         .client_order_ids
@@ -11794,10 +11803,10 @@ fn test_purge_order_cleans_index_only_forward_venue_id() {
         .index
         .client_order_ids
         .insert(client_order_id, venue_order_id);
-    cache
-        .index
-        .venue_order_ids
-        .insert(venue_order_id, client_order_id);
+    cache.index.venue_order_ids.insert(
+        (None, InstrumentId::from("AUD/USD.SIM"), venue_order_id),
+        client_order_id,
+    );
 
     cache.purge_order(client_order_id, false).unwrap();
 
@@ -14207,7 +14216,7 @@ fn test_update_order_rejects_fill_with_venue_id_owned_by_another_order_atomicall
     let owner_id = ClientOrderId::new("O-OWNER");
     let owned_venue_order_id = VenueOrderId::new("V-OWNED");
     cache
-        .add_venue_order_id(&owner_id, &owned_venue_order_id, false)
+        .add_venue_order_id(Some(AccountId::new("SIM-001")), InstrumentId::from("AUD/USD.SIM"), &owner_id, &owned_venue_order_id, false)
         .unwrap();
 
     let order = OrderTestBuilder::new(OrderType::Limit)
@@ -15122,7 +15131,7 @@ fn test_database_bulk_purge_failure_does_not_leave_partial_memory_purge() {
         let order = closed_order_in_cache(&mut cache, &instrument, &format!("O-PARTIAL-{index}"));
         let alias = VenueOrderId::new(format!("V-ALIAS-{index}"));
         cache
-            .index_venue_order_id(&order.client_order_id(), &alias)
+            .index_venue_order_id(None, InstrumentId::from("AUD/USD.SIM"), &order.client_order_id(), &alias)
             .unwrap();
         orders.push((order, alias));
     }

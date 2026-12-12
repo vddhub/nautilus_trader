@@ -202,7 +202,7 @@ async fn test_reconcile_mass_status_warns_on_untrusted_cached_client_origin(
     if !report_has_client_order_id {
         ctx.cache
             .borrow_mut()
-            .add_venue_order_id(&client_order_id, &venue_order_id, false)
+            .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
             .unwrap();
     }
 
@@ -271,7 +271,7 @@ async fn test_reconcile_mass_status_warns_on_venue_only_fill_from_other_client()
         .unwrap();
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     let mut mass_status = ExecutionMassStatus::new(
@@ -3136,7 +3136,7 @@ async fn test_mass_status_matches_order_by_venue_order_id() {
 
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     let mut mass_status = ExecutionMassStatus::new(
@@ -3193,7 +3193,7 @@ async fn test_mass_status_matches_order_by_venue_order_id_with_mismatched_client
 
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     // Report has wrong client_order_id but correct venue_order_id
@@ -3836,7 +3836,7 @@ async fn test_expired_order_applies_fills_before_terminal_event() {
     ctx.add_order(order.clone());
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     // Report shows order EXPIRED with partial fills
@@ -4032,7 +4032,7 @@ async fn test_duplicate_order_reports_reconciles_last_report() {
     ctx.add_order(order);
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     let mut mass_status = ExecutionMassStatus::new(
@@ -4206,7 +4206,7 @@ async fn test_partially_filled_order_has_fills_applied() {
     ctx.add_order(order);
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     let mut mass_status = ExecutionMassStatus::new(
@@ -4405,7 +4405,7 @@ async fn test_working_order_with_new_fills_updates_correctly() {
     ctx.add_order(order);
     ctx.cache
         .borrow_mut()
-        .add_venue_order_id(&client_order_id, &venue_order_id, false)
+        .add_venue_order_id(Some(test_account_id()), test_instrument_id(), &client_order_id, &venue_order_id, false)
         .unwrap();
 
     let mut mass_status = ExecutionMassStatus::new(

@@ -885,7 +885,7 @@ impl ExecutionManager {
                         .or_else(|| self.get_order(id))
                 })
                 .or_else(|| {
-                    self.get_order_by_venue_order_id(report.venue_order_id)
+                    self.get_order_by_venue_order_id(report.account_id, report.instrument_id, report.venue_order_id)
                         .map(|order| {
                             orders_projected
                                 .get(&order.client_order_id())
@@ -907,11 +907,12 @@ impl ExecutionManager {
                     orders_skipped_duplicate += 1;
 
                     // Still ensure venue_order_id is indexed even when skipping
-                    if let Err(e) = self
-                        .cache
-                        .borrow_mut()
-                        .index_venue_order_id(client_order_id, &report.venue_order_id)
-                    {
+                    if let Err(e) = self.cache.borrow_mut().index_venue_order_id(
+                        Some(report.account_id),
+                        report.instrument_id,
+                        client_order_id,
+                        &report.venue_order_id,
+                    ) {
                         log::warn!("Failed to index venue order ID: {e}");
                     }
 
@@ -986,11 +987,12 @@ impl ExecutionManager {
                 events.extend(order_events);
 
                 // Always ensure venue_order_id is indexed after reconciliation
-                if let Err(e) = self
-                    .cache
-                    .borrow_mut()
-                    .index_venue_order_id(&order.client_order_id(), &report.venue_order_id)
-                {
+                if let Err(e) = self.cache.borrow_mut().index_venue_order_id(
+                    Some(report.account_id),
+                    report.instrument_id,
+                    &order.client_order_id(),
+                    &report.venue_order_id,
+                ) {
                     log::warn!("Failed to index venue order ID: {e}");
                 }
             } else if let Some(instrument) = self.get_instrument(&report.instrument_id) {
@@ -1548,7 +1550,7 @@ impl ExecutionManager {
     fn cached_order_for_fill(&self, fill: &FillReport) -> Option<OrderAny> {
         fill.client_order_id
             .and_then(|id| self.get_order(id))
-            .or_else(|| self.get_order_by_venue_order_id(fill.venue_order_id))
+            .or_else(|| self.get_order_by_venue_order_id(fill.account_id, fill.instrument_id, fill.venue_order_id))
     }
 
     fn preserve_external_order_history(
@@ -1629,11 +1631,13 @@ impl ExecutionManager {
             )));
         }
 
-        if let Err(e) =
-            self.cache
-                .borrow_mut()
-                .add_venue_order_id(&order.client_order_id(), first, true)
-        {
+        if let Err(e) = self.cache.borrow_mut().add_venue_order_id(
+            order.account_id(),
+            order.instrument_id(),
+            &order.client_order_id(),
+            first,
+            true,
+        ) {
             log::error!("Cannot initialize venue order ID history: {e}");
             return;
         }
@@ -1974,11 +1978,14 @@ impl ExecutionManager {
         let mut mismatched_origins: Vec<(ClientOrderId, ClientId)> = Vec::new();
 
         let mut validate_report_source =
-            |direct_client_order_id: Option<ClientOrderId>, venue_order_id: VenueOrderId| {
+            |direct_client_order_id: Option<ClientOrderId>,
+             account_id: AccountId,
+             instrument_id: InstrumentId,
+             venue_order_id: VenueOrderId| {
                 let direct_client_order_id = direct_client_order_id
                     .filter(|client_order_id| cache.order_exists(client_order_id));
                 let indexed_client_order_id = cache
-                    .client_order_id(&venue_order_id)
+                    .client_order_id_for(&account_id, &instrument_id, &venue_order_id)
                     .copied()
                     .filter(|client_order_id| cache.order_exists(client_order_id));
                 for client_order_id in [direct_client_order_id, indexed_client_order_id]
@@ -1997,12 +2004,22 @@ impl ExecutionManager {
             };
 
         for report in mass_status.order_reports().values() {
-            validate_report_source(report.client_order_id, report.venue_order_id);
+            validate_report_source(
+                report.client_order_id,
+                report.account_id,
+                report.instrument_id,
+                report.venue_order_id,
+            );
         }
 
         for fills in mass_status.fill_reports().values() {
             for fill in fills {
-                validate_report_source(fill.client_order_id, fill.venue_order_id);
+                validate_report_source(
+                    fill.client_order_id,
+                    fill.account_id,
+                    fill.instrument_id,
+                    fill.venue_order_id,
+                );
             }
         }
 
@@ -2480,7 +2497,7 @@ impl ExecutionManager {
             let client_order_id = report.client_order_id.or_else(|| {
                 self.cache
                     .borrow()
-                    .client_order_id(&report.venue_order_id)
+                    .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                     .copied()
             });
 
@@ -2505,7 +2522,7 @@ impl ExecutionManager {
             let report = sourced.report;
             let order = match report.client_order_id {
                 Some(client_order_id) => self.get_order(client_order_id),
-                None => self.get_order_by_venue_order_id(report.venue_order_id),
+                None => self.get_order_by_venue_order_id(report.account_id, report.instrument_id, report.venue_order_id),
             };
 
             let Some(order) = order else {
@@ -3052,7 +3069,7 @@ impl ExecutionManager {
         venue_reports: &[PositionStatusReport],
     ) -> anyhow::Result<PositionFillReportPreparation> {
         let cache = self.cache();
-        let venue_client_order_id = cache.client_order_id(&report.venue_order_id).copied();
+        let venue_client_order_id = cache.client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id).copied();
 
         if let (Some(report_client_order_id), Some(venue_client_order_id)) =
             (report.client_order_id, venue_client_order_id)
@@ -3515,7 +3532,7 @@ impl ExecutionManager {
                 let client_order_id = fill_report.client_order_id.or_else(|| {
                     self.cache
                         .borrow()
-                        .client_order_id(&fill_report.venue_order_id)
+                        .client_order_id_for(&fill_report.account_id, &fill_report.instrument_id, &fill_report.venue_order_id)
                         .copied()
                 });
 
@@ -3568,7 +3585,7 @@ impl ExecutionManager {
             && self
                 .cache
                 .borrow()
-                .client_order_id(&report.venue_order_id)
+                .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                 .is_none_or(|id| *id == client_order_id)
         {
             if Self::submission_is_unacknowledged(&order) {
@@ -3677,10 +3694,15 @@ impl ExecutionManager {
         self.cache().order(&client_order_id).map(|o| o.clone())
     }
 
-    fn get_order_by_venue_order_id(&self, venue_order_id: VenueOrderId) -> Option<OrderAny> {
+    fn get_order_by_venue_order_id(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        venue_order_id: VenueOrderId,
+    ) -> Option<OrderAny> {
         let cache = self.cache();
         cache
-            .client_order_id(&venue_order_id)
+            .client_order_id_for(&account_id, &instrument_id, &venue_order_id)
             .and_then(|client_order_id| cache.order(client_order_id).map(|o| o.clone()))
     }
 
@@ -3692,7 +3714,7 @@ impl ExecutionManager {
         let client_order_id = report.client_order_id.or_else(|| {
             self.cache
                 .borrow()
-                .client_order_id(&report.venue_order_id)
+                .client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id)
                 .copied()
         });
 
@@ -5148,7 +5170,12 @@ impl ExecutionManager {
                 return (Vec::new(), None);
             }
 
-            if let Err(e) = cache.index_venue_order_id(&client_order_id, &report.venue_order_id) {
+            if let Err(e) = cache.index_venue_order_id(
+                Some(report.account_id),
+                report.instrument_id,
+                &client_order_id,
+                &report.venue_order_id,
+            ) {
                 log::warn!("Failed to index venue order ID: {e}");
             }
         }
@@ -5433,7 +5460,7 @@ impl ExecutionManager {
         let cache = self.cache();
         let order = cache.order(&fill.client_order_id).or_else(|| {
             cache
-                .client_order_id(&fill.venue_order_id)
+                .client_order_id_for(&fill.account_id, &fill.instrument_id, &fill.venue_order_id)
                 .and_then(|client_order_id| cache.order(client_order_id))
         })?;
 
@@ -5617,7 +5644,7 @@ fn position_fill_report_matches(
 ) -> bool {
     let client_order_id = report
         .client_order_id
-        .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
+        .or_else(|| cache.client_order_id_for(&report.account_id, &report.instrument_id, &report.venue_order_id).copied());
 
     let flip = match client_order_id.map(&mut flip_for_order).transpose() {
         Ok(flip) => flip.flatten(),
